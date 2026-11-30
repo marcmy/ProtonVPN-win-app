@@ -14,12 +14,6 @@ on:
       - '.github/scripts/submit-nuget-snapshot.py'
   pull_request:
     branches: [marc/proton-main]
-    paths:
-      - '**/*.csproj'
-      - '**/*.props'
-      - '.github/workflows/nuget-dependency-submission.yml'
-      - '.github/scripts/restore-nuget-lockfiles.ps1'
-      - '.github/scripts/submit-nuget-snapshot.py'
   workflow_dispatch:
   schedule:
     - cron: '13 9 * * 1'
