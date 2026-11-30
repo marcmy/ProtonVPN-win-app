@@ -60,12 +60,20 @@ public class ProfilesManager : IProfilesManager,
 
     public IOrderedEnumerable<IConnectionProfile> GetAll()
     {
-        return _profiles.OrderBy(p => p.CreationDateTimeUtc);
+        // OrderBy is deferred; copy the list while holding the same lock
+        // used by writers so callers can enumerate safely after returning.
+        lock (_lock)
+        {
+            return _profiles.ToArray().OrderBy(p => p.CreationDateTimeUtc);
+        }
     }
 
     public IConnectionProfile? GetById(Guid profileId)
     {
-        return _profiles.FirstOrDefault(p => p.Id == profileId);
+        lock (_lock)
+        {
+            return _profiles.FirstOrDefault(p => p.Id == profileId);
+        }
     }
 
     public void OverrideProfiles(IEnumerable<IConnectionProfile> profiles)
