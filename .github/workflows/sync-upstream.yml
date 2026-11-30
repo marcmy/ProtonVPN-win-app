@@ -243,9 +243,29 @@ jobs:
           git push origin "$AUDITED_SHA:refs/heads/$REVIEW_BRANCH"
           gh pr create --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$REVIEW_BRANCH" \
             --title "Sync upstream master" \
-            --body "Audited upstream merge candidate. Wait for applicable CI, then use Create a merge commit (not squash or rebase) to retain upstream ancestry."
+            --body "Audited upstream merge candidate. GitHub auto-merge waits for mandatory CI; merge commits preserve upstream ancestry."
           published="$(gh pr view "$REVIEW_BRANCH" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
           [[ "$published" == "$AUDITED_SHA" ]]
+
+          # Security policy and CI helpers require manual review if upstream changes them.
+          if ! git diff --quiet "$BASE_SHA" "$AUDITED_SHA" -- .github/workflows .github/scripts .github/codeql .github/dependabot.yml .github/SECURITY-AUTOMATION.md .trivyignore.yaml .syft.yaml; then
+            echo "::error::Security policy or CI helpers changed; sync PR left for review."
+            exit 1
+          fi
+
+          # Require the complete, strict set of GitHub Actions checks before
+          # requesting native auto-merge. A missing rule leaves the PR open.
+          encoded_branch="$(jq -rn --arg branch "$FORK_BRANCH" '$branch|@uri')"
+          expected='["Audit GitHub Actions","VSTest (Client)","VSTest (Libraries)","VSTest (Service)","VSTest (Integration)","Run fork regression tests (Core)","Run fork regression tests (Ui)","Run fork regression tests (Integration)","Advanced CodeQL (csharp)","Advanced CodeQL (python)","Advanced CodeQL (cpp)","Advanced CodeQL (actions)","Patch packaging and secure staging tests","Build and package client and service changes","Restore resolved NuGet dependency graph","Trivy security scan","Generate independent SBOM","Trivy Medium+ report","Verify resolved NuGet graph"]'
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/$encoded_branch" | jq -e --argjson expected "$expected" '
+            any(.[]; .type == "required_status_checks" and
+              .parameters.strict_required_status_checks_policy == true and
+              ((.parameters.required_status_checks | map(select(.integration_id == 15368) | .context)) as $actual |
+                all($expected[]; . as $name | $actual | index($name) != null)))' >/dev/null || {
+            echo "::error::Mandatory CI protection is incomplete; sync PR left open."
+            exit 1
+          }
+          gh pr merge "$REVIEW_BRANCH" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$AUDITED_SHA"
 
       - name: Open conflict pull request
         if: steps.sync.outputs.conflict == 'true'
