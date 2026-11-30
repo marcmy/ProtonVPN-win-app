@@ -156,8 +156,8 @@ public abstract class DnsOverHttpsResolverBase : DnsResolverBase
     private async Task<DnsResponse> ResolveForHostAsync(IpAddress ipAddress,
         DnsOverHttpsParallelHttpRequestConfiguration config, CancellationToken cancellationToken)
     {
-        HttpRequestMessage request = CreateRequestMessage(ipAddress, config);
-        HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken);
+        using HttpRequestMessage request = CreateRequestMessage(ipAddress, config);
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken);
         ThrowIfHttpResponseMessageIsNotSuccess(response, config);
         byte[] dnsResponseMessageBytes = await response.Content.ReadAsByteArrayAsync();
         Logger.Info<DnsResponseLog>($"Successfully resolved host '{config.Host}' " +

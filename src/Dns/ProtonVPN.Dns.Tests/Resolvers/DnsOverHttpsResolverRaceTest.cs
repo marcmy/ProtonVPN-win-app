@@ -147,6 +147,35 @@ public class DnsOverHttpsResolverRaceTest
             "Requests that lost the race must not reach the global unhandled-exception handler.");
     }
 
+    [TestMethod]
+    public async Task ResolveAsync_DisposesResponseContentAfterParsing()
+    {
+        TrackingContent content = new(DNS_RESPONSE.FromBase64String());
+        _httpMessageHandler.RespondSuccessfully(FAST_IP_ADDRESS, TimeSpan.Zero, content);
+        _httpMessageHandler.RespondUnreachable(SLOW_IP_ADDRESS_1, TimeSpan.FromMilliseconds(200));
+        _httpMessageHandler.RespondUnreachable(SLOW_IP_ADDRESS_2, TimeSpan.FromMilliseconds(200));
+        _httpMessageHandler.RespondUnreachable(SECOND_PROVIDER_IP_ADDRESS, TimeSpan.FromMilliseconds(200));
+
+        DnsResponse response = await _resolver.ResolveAsync(HOST, CancellationToken.None);
+
+        Assert.IsNotNull(response);
+        Assert.IsTrue(content.IsDisposed, "Response content must be disposed after parsing.");
+    }
+
+    private sealed class TrackingContent(byte[] data) : ByteArrayContent(data)
+    {
+        public bool IsDisposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                IsDisposed = true;
+            }
+            base.Dispose(disposing);
+        }
+    }
+
     // Behaves like a real socket: honours cancellation and faults the request when the host is unreachable.
     private class ScriptedHttpMessageHandler : HttpMessageHandler
     {
@@ -155,14 +184,14 @@ public class DnsOverHttpsResolverRaceTest
 
         public int CancelledRequestCount => _cancelledRequestCount;
 
-        public void RespondSuccessfully(string ipAddress, TimeSpan delay)
+        public void RespondSuccessfully(string ipAddress, TimeSpan delay, HttpContent content = null)
         {
             _responses[ipAddress] = async cancellationToken =>
             {
                 await DelayAsync(delay, cancellationToken);
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new ByteArrayContent(DNS_RESPONSE.FromBase64String())
+                    Content = content ?? new ByteArrayContent(DNS_RESPONSE.FromBase64String())
                 };
             };
         }
