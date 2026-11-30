@@ -13,6 +13,7 @@ concurrency:
 
 env:
   FORK_BRANCH: marc/proton-main
+  REVIEW_BRANCH: sync/upstream-master
   UPSTREAM_REPO: ProtonVPN/win-app
   UPSTREAM_BRANCH: master
   # Paths that always keep the fork's version, so upstream CI changes never land here
@@ -62,10 +63,31 @@ jobs:
         with:
           ref: ${{ env.FORK_BRANCH }}
           fetch-depth: 0
-          # A PAT lets the push trigger the fork's CI
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
+          # Require the existing environment credential so PR events trigger CI.
+          token: ${{ secrets.SYNC_TOKEN }}
+
+      - name: Check for outstanding sync reviews
+        id: pending
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::SYNC_TOKEN is required for PR-triggered validation."
+            exit 1
+          fi
+          for branch in "$REVIEW_BRANCH" upstream-sync; do
+            number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+            if [[ -n "$number" ]]; then
+              echo "Sync PR #$number already awaits review; leaving it untouched."
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
 
       - name: Merge upstream
+        if: steps.pending.outputs.exists != 'true'
         id: sync
         shell: bash
         run: |
@@ -129,7 +151,8 @@ jobs:
       #   if: steps.sync.outputs.changed == 'true'
       #   run: make test
 
-      - name: Push sync
+      - name: Audit exact sync candidate
+        id: audit
         if: steps.sync.outputs.changed == 'true'
         shell: bash
         env:
@@ -185,13 +208,50 @@ jobs:
               --min-severity medium --min-confidence high --no-progress "$audit_dir/source"
             echo "Security audit passed for $candidate"
           )
-          git push origin "$candidate:refs/heads/$FORK_BRANCH"
+          echo "sha=$candidate" >> "$GITHUB_OUTPUT"
+
+      - name: Open audited sync pull request
+        if: steps.sync.outputs.changed == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          BASE_SHA: ${{ steps.sync.outputs.base_sha }}
+          AUDITED_SHA: ${{ steps.audit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Publish only the audited commit; never rewrite a pending review.
+          [[ "$AUDITED_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(git rev-parse HEAD)" == "$AUDITED_SHA" ]]
+          git merge-base --is-ancestor "$BASE_SHA" "$AUDITED_SHA"
+          remote_base="$(git ls-remote --exit-code origin "refs/heads/$FORK_BRANCH" | cut -f1)"
+          if [[ "$remote_base" != "$BASE_SHA" ]]; then
+            echo "::error::Fork branch advanced during synchronization; retry from the new base."
+            exit 1
+          fi
+          for branch in "$REVIEW_BRANCH" upstream-sync; do
+            number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$branch" --state open --json number --jq '.[0].number // empty')"
+            if [[ -n "$number" ]]; then
+              echo "::error::A sync review opened while preparing this candidate."
+              exit 1
+            fi
+          done
+          remote_review="$(git ls-remote origin "refs/heads/$REVIEW_BRANCH" | cut -f1)"
+          if [[ -n "$remote_review" && "$remote_review" != "$AUDITED_SHA" ]]; then
+            echo "::error::Existing sync review branch differs; inspect before retrying."
+            exit 1
+          fi
+          git push origin "$AUDITED_SHA:refs/heads/$REVIEW_BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$REVIEW_BRANCH" \
+            --title "Sync upstream master" \
+            --body "Audited upstream merge candidate. Wait for applicable CI, then use Create a merge commit (not squash or rebase) to retain upstream ancestry."
+          published="$(gh pr view "$REVIEW_BRANCH" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
+          [[ "$published" == "$AUDITED_SHA" ]]
 
       - name: Open conflict pull request
         if: steps.sync.outputs.conflict == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
           GH_REPO: ${{ github.repository }}
           BASE_SHA: ${{ steps.sync.outputs.base_sha }}
           UPSTREAM_REF: upstream/${{ env.UPSTREAM_BRANCH }}
