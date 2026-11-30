@@ -52,8 +52,9 @@ public class NamedPipesConnectionFactory : INamedPipesConnectionFactory
     public async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext _,
         CancellationToken cancellationToken = default)
     {
-        return await InternalConnectAsync(CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, _cancellationTokenSource.Token).Token);
+        using CancellationTokenSource linkedCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken, _cancellationTokenSource.Token);
+        return await InternalConnectAsync(linkedCancellationTokenSource.Token);
     }
 
     private async Task<Stream> InternalConnectAsync(CancellationToken cancellationToken)

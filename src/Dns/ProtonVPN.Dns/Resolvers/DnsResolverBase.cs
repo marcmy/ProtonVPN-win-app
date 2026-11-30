@@ -89,8 +89,8 @@ public abstract class DnsResolverBase
     protected async Task<DnsResponse> WaitAnySuccessfulResolveAsync(
         IList<Func<CancellationToken, Task<DnsResponse>>> resolveFuncs, TimeSpan timeout, CancellationToken cancellationToken)
     {
-        CancellationTokenSource timeoutCancellationTokenSource = new(timeout);
-        CancellationTokenSource childCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(
+        using CancellationTokenSource timeoutCancellationTokenSource = new(timeout);
+        using CancellationTokenSource childCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken, timeoutCancellationTokenSource.Token);
         IList<Task<DnsResponse>> resolveTasks = resolveFuncs
             .Select(resolveTask => resolveTask(childCancellationTokenSource.Token)).ToList();
