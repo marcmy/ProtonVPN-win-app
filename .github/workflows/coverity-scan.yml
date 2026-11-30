@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '23 5 * * 1' # Weekly, UTC
   workflow_dispatch:
+    inputs:
+      diagnostic_only:
+        description: 'Capture and retain diagnostics without submitting to Coverity'
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -156,6 +161,7 @@ jobs:
           retention-days: 7
 
       - name: Compress and submit capture
+        if: ${{ !inputs.diagnostic_only }}
         shell: pwsh
         env:
           COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
@@ -173,7 +179,15 @@ jobs:
           try {
             & curl.exe --fail --silent --show-error --data-urlencode "version=$version" --data-urlencode "description=marc/proton-main x64 CSharp" --data-urlencode "email=$env:COVERITY_SCAN_EMAIL" --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --data-urlencode "file_name=$([IO.Path]::GetFileName($archive))" --output $response "$api/init"
             if ($LASTEXITCODE -ne 0) { throw 'Coverity initialization failed' }
-            $build = Get-Content -LiteralPath $response -Raw | ConvertFrom-Json
+            $raw = Get-Content -LiteralPath $response -Raw
+            try {
+              $build = $raw | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+              if ($raw -match '(?i)\b(quota|limit|too many|maximum number)\b') {
+                throw 'Coverity declined submission: response indicates a possible quota or submission limit.'
+              }
+              throw 'Coverity initialization returned non-JSON; response omitted to protect credentials.'
+            }
             $url = [string]$build.url
             if ($url -notmatch '^https://') { throw 'Invalid cloud upload URL' }
             Write-Output "::add-mask::$url"
