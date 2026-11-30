@@ -52,7 +52,7 @@ public class TaskScheduler : ITaskScheduler
     {
         using TaskService taskService = new();
 
-        TaskDefinition taskDef = taskService.NewTask();
+        using TaskDefinition taskDef = taskService.NewTask();
 
         // Trigger: On boot
         taskDef.Triggers.Add(new BootTrigger());
@@ -72,6 +72,7 @@ public class TaskScheduler : ITaskScheduler
         taskDef.Settings.ExecutionTimeLimit = TimeSpan.Zero; // No time limit
 
         // Create or update scheduled task (Ex.: Updates path on version updates)
-        taskService.RootFolder.RegisterTaskDefinition(taskName, taskDef);
+        using TaskFolder rootFolder = taskService.RootFolder;
+        using Microsoft.Win32.TaskScheduler.Task registeredTask = rootFolder.RegisterTaskDefinition(taskName, taskDef);
     }
 }
