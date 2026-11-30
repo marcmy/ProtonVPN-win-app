@@ -19,7 +19,8 @@ public sealed class ServerHealthRefreshScheduler : IDisposable
     private readonly Timer? _timer;
     private Discovery? _activeDiscovery;
     private long _sequence;
-    private bool _disposed;
+    // Progress notifications also read this flag from worker threads outside _sync.
+    private volatile bool _disposed;
     private bool _priorityRequestPending;
 
     public event EventHandler? ProgressChanged;
