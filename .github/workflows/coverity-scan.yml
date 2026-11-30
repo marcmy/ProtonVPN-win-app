@@ -1,0 +1,126 @@
+name: Coverity Scan
+
+on:
+  schedule:
+    - cron: '23 5 * * 1' # Weekly, UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: coverity-scan
+  cancel-in-progress: false
+
+jobs:
+  coverity_scan:
+    name: Scan
+    if: github.repository == 'marcmy/ProtonVPN-win-app' && github.ref == 'refs/heads/marc/proton-main'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    environment:
+      name: coverity-scan
+      deployment: false
+    permissions:
+      contents: read
+    env:
+      COVERITY_PROJECT: marcmy/ProtonVPN-win-app
+    steps:
+      - name: Check Coverity project ID
+        shell: pwsh
+        env:
+          COVERITY_SCAN_PROJECT_ID: ${{ vars.COVERITY_SCAN_PROJECT_ID }}
+        run: |
+          if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID repository variable first.' }
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Set up .NET 10
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@30375c66a4eea26614e0d39710365f22f8b0af57 # v3
+
+      - name: Restore Windows application projects
+        shell: pwsh
+        run: |
+          $projects = @(
+            'src/Client/ProtonVPN.Client/ProtonVPN.Client.csproj',
+            'src/ProtonVPN.Service/ProtonVPN.Service.csproj',
+            'src/ProtonVPN.Launcher/ProtonVPN.Launcher.csproj'
+          )
+          foreach ($project in $projects) {
+            & dotnet restore $project --runtime win-x64 -p:Platform=x64 --disable-parallel -m:1
+            if ($LASTEXITCODE -ne 0) { throw "Restore failed: $project" }
+          }
+          & dotnet build-server shutdown
+          if ($LASTEXITCODE -ne 0) { throw 'Build server shutdown failed' }
+
+      - name: Download Coverity Build Tool
+        shell: pwsh
+        env:
+          COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+          COVERITY_SCAN_EMAIL: ${{ secrets.COVERITY_SCAN_EMAIL }}
+        run: |
+          if (!$env:COVERITY_SCAN_TOKEN -or !$env:COVERITY_SCAN_EMAIL) { throw 'Configure both Coverity secrets first.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'coverity.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'coverity'
+          & curl.exe --fail --silent --show-error --location --retry 3 --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --data-urlencode "project=$env:COVERITY_PROJECT" --output $archive https://scan.coverity.com/download/win64
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity download failed' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $tool = Get-ChildItem -LiteralPath $root -Recurse -File -Filter cov-build.exe | Select-Object -First 1
+          if (!$tool) { throw 'cov-build.exe was not found in the archive' }
+          "COVERITY_BIN=$($tool.DirectoryName)" >> $env:GITHUB_ENV
+
+      - name: Capture C# application builds
+        shell: pwsh
+        env:
+          UseSharedCompilation: 'false'
+          MSBUILDDISABLENODEREUSE: '1'
+          DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+        run: |
+          & (Join-Path $env:COVERITY_BIN 'cov-configure.exe') --cs
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity C# compiler configuration failed' }
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir cov-int $pwsh -NoLogo -NoProfile -File .github/scripts/coverity-build.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity capture failed' }
+          if (!(Test-Path -LiteralPath cov-int/build-log.txt)) { throw 'Coverity capture log missing' }
+
+      - name: Compress and submit capture
+        shell: pwsh
+        env:
+          COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+          COVERITY_SCAN_EMAIL: ${{ secrets.COVERITY_SCAN_EMAIL }}
+          COVERITY_SCAN_PROJECT_ID: ${{ vars.COVERITY_SCAN_PROJECT_ID }}
+        run: |
+          if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID to the numeric Coverity project ID.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'protonvpn-coverity.tar.xz'
+          & tar.exe -cJf $archive cov-int
+          if ($LASTEXITCODE -ne 0) { throw 'Capture compression failed' }
+          Write-Host "Archive bytes: $((Get-Item -LiteralPath $archive).Length)"
+          $version = (git rev-parse --short=12 HEAD).Trim()
+          $api = "https://scan.coverity.com/projects/$env:COVERITY_SCAN_PROJECT_ID/builds"
+          $response = Join-Path $env:RUNNER_TEMP 'coverity-init.json'
+          try {
+            & curl.exe --fail --silent --show-error --data-urlencode "version=$version" --data-urlencode "description=marc/proton-main x64 CSharp" --data-urlencode "email=$env:COVERITY_SCAN_EMAIL" --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --data-urlencode "file_name=$([IO.Path]::GetFileName($archive))" --output $response "$api/init"
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity initialization failed' }
+            $build = Get-Content -LiteralPath $response -Raw | ConvertFrom-Json
+            $url = [string]$build.url
+            if ($url -notmatch '^https://') { throw 'Invalid cloud upload URL' }
+            Write-Output "::add-mask::$url"
+            $id = [string]$build.build_id
+            if ($id -notmatch '^\d+$') { throw 'Invalid Coverity build ID' }
+            & curl.exe --fail --silent --show-error --request PUT --header 'Content-Type: application/json' --upload-file $archive --output NUL $url
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity cloud upload failed' }
+            & curl.exe --fail --silent --show-error --request PUT --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --output NUL "$api/$id/enqueue"
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity enqueue failed' }
+            Write-Host "Coverity build $id enqueued for analysis."
+          } finally {
+            Remove-Item -LiteralPath $response -Force -ErrorAction SilentlyContinue
+          }
