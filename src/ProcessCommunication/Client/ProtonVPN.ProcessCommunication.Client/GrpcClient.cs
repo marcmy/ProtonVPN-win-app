@@ -99,7 +99,7 @@ public class GrpcClient : IGrpcClient
 
     public async Task<T> GetServiceControllerOrThrowAsync<T>(TimeSpan timeout) where T : IServiceController
     {
-        CancellationTokenSource cts = new(timeout);
+        using CancellationTokenSource cts = new(timeout);
         IServiceController serviceController = GetServiceController<T>();
 
         try

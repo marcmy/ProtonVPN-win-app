@@ -58,6 +58,6 @@ public class ClientStartHandler : IHandler,
 
     public void Receive(ApplicationStartedMessage message)
     {
-        _systemTimeValidator.CheckAsync(new CancellationTokenSource().Token).FireAndForget();
+        _systemTimeValidator.CheckAsync(CancellationToken.None).FireAndForget();
     }
 }
