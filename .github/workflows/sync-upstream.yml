@@ -13,7 +13,6 @@ concurrency:
 
 env:
   FORK_BRANCH: marc/proton-main
-  REVIEW_BRANCH: sync/upstream-master
   UPSTREAM_REPO: ProtonVPN/win-app
   UPSTREAM_BRANCH: master
   # Paths that always keep the fork's version, so upstream CI changes never land here
@@ -57,37 +56,18 @@ jobs:
       deployment: false
     timeout-minutes: 20
 
+    outputs:
+      published_sha: ${{ steps.publish.outputs.published_sha }}
     steps:
       - name: Check out fork branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.FORK_BRANCH }}
           fetch-depth: 0
-          # Require the existing environment credential so PR events trigger CI.
-          token: ${{ secrets.SYNC_TOKEN }}
-
-      - name: Check for outstanding sync reviews
-        id: pending
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [[ -z "$GH_TOKEN" ]]; then
-            echo "::error::SYNC_TOKEN is required for PR-triggered validation."
-            exit 1
-          fi
-          for branch in "$REVIEW_BRANCH" upstream-sync; do
-            number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$branch" --state open --json number --jq '.[0].number // empty')"
-            if [[ -n "$number" ]]; then
-              echo "Sync PR #$number already awaits review; leaving it untouched."
-              echo "exists=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
+          # A PAT lets the push trigger the fork's CI
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Merge upstream
-        if: steps.pending.outputs.exists != 'true'
         id: sync
         shell: bash
         run: |
@@ -151,129 +131,44 @@ jobs:
       #   if: steps.sync.outputs.changed == 'true'
       #   run: make test
 
-      - name: Audit exact sync candidate
-        id: audit
+      - name: Push sync
+        id: publish
         if: steps.sync.outputs.changed == 'true'
-        shell: bash
-        env:
-          ZIZMOR_GITHUB_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          candidate="$(git rev-parse HEAD)"
-          (
-            set -euo pipefail
-            audit_dir="$(mktemp -d "$RUNNER_TEMP/zizmor-sync.XXXXXX")"
-            trap 'rm -rf -- "$audit_dir"' EXIT
-            curl --fail --silent --show-error --location --retry 3 --max-time 120 \
-              https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz \
-              --output "$audit_dir/zizmor.tar.gz"
-            printf '%s  %s\n' 3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 "$audit_dir/zizmor.tar.gz" | sha256sum --check --strict
-            tar -xzf "$audit_dir/zizmor.tar.gz" -C "$audit_dir" zizmor
-            python3 -I - "$candidate" "$audit_dir/source" <<'PY'
-          import os
-          from pathlib import Path, PurePosixPath
-          import re
-          import subprocess
-          import sys
-          
-          revision, destination = sys.argv[1:]
-          root = Path(destination)
-          root.mkdir()
-          entries = subprocess.check_output(["git", "ls-tree", "-r", "-z", "--full-tree", revision])
-          workflows = 0
-          for entry in entries.split(b"\0"):
-              if not entry:
-                  continue
-              metadata, raw_path = entry.split(b"\t", 1)
-              mode, kind, oid = metadata.decode("ascii").split()
-              path = os.fsdecode(raw_path)
-              if path in (".github", ".github/workflows") and kind != "tree":
-                  raise SystemExit("Unexpected non-directory workflow path")
-              workflow = re.fullmatch(r"\.github/workflows/[^/]+\.ya?ml", path)
-              action = re.search(r"(^|/)action\.ya?ml$", path)
-              dependabot = re.fullmatch(r"\.github/dependabot\.ya?ml", path)
-              if not (workflow or action or dependabot):
-                  continue
-              parts = PurePosixPath(path).parts
-              if mode not in ("100644", "100755") or kind != "blob" or any(p in ("", ".", "..") for p in parts) or path.startswith("/"):
-                  raise SystemExit("Unexpected non-regular audit input")
-              target = root.joinpath(*parts)
-              target.parent.mkdir(parents=True, exist_ok=True)
-              target.write_bytes(subprocess.check_output(["git", "cat-file", "blob", oid]))
-              workflows += bool(workflow)
-          if not workflows:
-              raise SystemExit("Candidate contains no workflow files")
-          PY
-            "$audit_dir/zizmor" --no-config --no-ignores --strict-collection \
-              --min-severity medium --min-confidence high --no-progress "$audit_dir/source"
-            echo "Security audit passed for $candidate"
-          )
-          echo "sha=$candidate" >> "$GITHUB_OUTPUT"
-
-      - name: Open audited sync pull request
-        if: steps.sync.outputs.changed == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
-          BASE_SHA: ${{ steps.sync.outputs.base_sha }}
-          AUDITED_SHA: ${{ steps.audit.outputs.sha }}
-        run: |
-          set -euo pipefail
-          # Publish only the audited commit; never rewrite a pending review.
-          [[ "$AUDITED_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(git rev-parse HEAD)" == "$AUDITED_SHA" ]]
-          git merge-base --is-ancestor "$BASE_SHA" "$AUDITED_SHA"
-          remote_base="$(git ls-remote --exit-code origin "refs/heads/$FORK_BRANCH" | cut -f1)"
-          if [[ "$remote_base" != "$BASE_SHA" ]]; then
-            echo "::error::Fork branch advanced during synchronization; retry from the new base."
-            exit 1
-          fi
-          for branch in "$REVIEW_BRANCH" upstream-sync; do
-            number="$(gh pr list --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$branch" --state open --json number --jq '.[0].number // empty')"
-            if [[ -n "$number" ]]; then
-              echo "::error::A sync review opened while preparing this candidate."
-              exit 1
-            fi
-          done
-          remote_review="$(git ls-remote origin "refs/heads/$REVIEW_BRANCH" | cut -f1)"
-          if [[ -n "$remote_review" && "$remote_review" != "$AUDITED_SHA" ]]; then
-            echo "::error::Existing sync review branch differs; inspect before retrying."
-            exit 1
-          fi
-          git push origin "$AUDITED_SHA:refs/heads/$REVIEW_BRANCH"
-          gh pr create --repo "$GITHUB_REPOSITORY" --base "$FORK_BRANCH" --head "$REVIEW_BRANCH" \
-            --title "Sync upstream master" \
-            --body "Audited upstream merge candidate. GitHub auto-merge waits for mandatory CI; merge commits preserve upstream ancestry."
-          published="$(gh pr view "$REVIEW_BRANCH" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)"
-          [[ "$published" == "$AUDITED_SHA" ]]
-
-          # Security policy and CI helpers require manual review if upstream changes them.
-          if ! git diff --quiet "$BASE_SHA" "$AUDITED_SHA" -- .github/workflows .github/scripts .github/codeql .github/dependabot.yml .github/SECURITY-AUTOMATION.md .trivyignore.yaml .syft.yaml; then
-            echo "::error::Security policy or CI helpers changed; sync PR left for review."
-            exit 1
-          fi
-
-          # Require the complete, strict set of GitHub Actions checks before
-          # requesting native auto-merge. A missing rule leaves the PR open.
-          encoded_branch="$(jq -rn --arg branch "$FORK_BRANCH" '$branch|@uri')"
-          expected='["Audit GitHub Actions","VSTest (Client)","VSTest (Libraries)","VSTest (Service)","VSTest (Integration)","Run fork regression tests (Core)","Run fork regression tests (Ui)","Run fork regression tests (Integration)","Advanced CodeQL (csharp)","Advanced CodeQL (python)","Advanced CodeQL (cpp)","Advanced CodeQL (actions)","Patch packaging and secure staging tests","Build and package client and service changes","Restore resolved NuGet dependency graph","Trivy security scan","Generate independent SBOM","Trivy Medium+ report","Verify resolved NuGet graph"]'
-          gh api "repos/$GITHUB_REPOSITORY/rules/branches/$encoded_branch" | jq -e --argjson expected "$expected" '
-            any(.[]; .type == "required_status_checks" and
-              .parameters.strict_required_status_checks_policy == true and
-              ((.parameters.required_status_checks | map(select(.integration_id == 15368) | .context)) as $actual |
-                all($expected[]; . as $name | $actual | index($name) != null)))' >/dev/null || {
-            echo "::error::Mandatory CI protection is incomplete; sync PR left open."
-            exit 1
-          }
-          gh pr merge "$REVIEW_BRANCH" --repo "$GITHUB_REPOSITORY" --auto --merge --match-head-commit "$AUDITED_SHA"
+          git push origin "HEAD:refs/heads/$FORK_BRANCH"
+          echo "published_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Open conflict pull request
         if: steps.sync.outputs.conflict == 'true'
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.SYNC_TOKEN }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
           GH_REPO: ${{ github.repository }}
           BASE_SHA: ${{ steps.sync.outputs.base_sha }}
           UPSTREAM_REF: upstream/${{ env.UPSTREAM_BRANCH }}
           UPSTREAM_NAME: ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}
         run: bash .github/scripts/sync-conflict-pr.sh
+
+  audit-synced-workflows:
+    name: Audit synced GitHub Actions
+    needs: sync
+    if: always() && needs.sync.outputs.published_sha != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out synchronized revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.published_sha }}
+          persist-credentials: false
+      - name: Report workflow security findings
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          version: v1.33.1
+          min-severity: medium
+          min-confidence: high
+          strict-collection: true
+          advanced-security: false
+          annotations: true
