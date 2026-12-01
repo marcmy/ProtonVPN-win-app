@@ -86,7 +86,10 @@ public static class SentryInitializer
                 return null;
             }
 
-            e.SetTag("ProcessName", Process.GetCurrentProcess().ProcessName);
+            using (Process currentProcess = Process.GetCurrentProcess())
+            {
+                e.SetTag("ProcessName", currentProcess.ProcessName);
+            }
             e.SetTag("Architecture", OSArchitecture.StringValue);
             e.SetTag("WindowsSKU", WindowsSku.GetHexString());
             e.User.Id = DeviceIdStaticBuilder.GetDeviceId();

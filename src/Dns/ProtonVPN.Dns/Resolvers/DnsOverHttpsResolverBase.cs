@@ -162,7 +162,9 @@ public abstract class DnsOverHttpsResolverBase : DnsResolverBase
         byte[] dnsResponseMessageBytes = await response.Content.ReadAsByteArrayAsync();
         Logger.Info<DnsResponseLog>($"Successfully resolved host '{config.Host}' " +
             $"with DNS over HTTPS provider '{config.ProviderUrl}'.");
-        DnsMessage dnsMessage = DnsMessage.Parse(dnsResponseMessageBytes);
+        DnsMessage dnsMessage = DnsMessage.Parse(dnsResponseMessageBytes)
+            ?? throw new DnsException($"The DNS over HTTPS provider '{config.ProviderUrl}' " +
+                $"returned an unparsable response for host '{config.Host}'.");
         return ParseDnsResponseMessage(config, dnsMessage);
     }
 

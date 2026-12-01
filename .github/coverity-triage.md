@@ -1,0 +1,73 @@
+# Coverity triage notes
+
+Triage of the Coverity Scan export of 2026-11-30 (32 outstanding defects).
+Use this file to mark defects in the Coverity UI and to avoid re-reviewing
+them. Update it when a scan adds new first-party findings.
+
+Status values:
+
+- **False positive**: read and confirmed not to be a bug.
+- **Generated**: in compiler-generated code; exclude from analysis.
+- **Fixed**: fixed in this repository.
+
+## Fixed
+
+| CID | Location | Fix |
+| --- | --- | --- |
+| 1690694, 1690697 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolverBase.cs` `ResolveForHostAsync` | A null result from `DnsMessage.Parse()` now throws `DnsException` and is no longer dereferenced in `ParseDnsResponseMessage()`. |
+| (none) | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `BeforeSend` | `Process.GetCurrentProcess()` created a `Process` per event and never disposed it; now disposed. Found while reviewing CID 1690715, which itself is a false positive (see Resource leak below). |
+| 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
+| 1690720 | `src/ProtonVPN.Service/KillSwitch/KillSwitch.cs` `HandleKillSwitchModeChange` | Re-read `_lastVpnState` without the lock in each `case` guard, ignoring the snapshot the caller took; a concurrent state change could make every guard false and skip the firewall update. Now uses the snapshot. |
+
+## Generated code (exclude, do not patch)
+
+Six null-dereference reports are in x:Bind code generated under
+`src/Client/ProtonVPN.Client/obj/x64/Release/`: 1690678, 1690684, 1690690,
+1690721, 1690727, 1690729. Recommendation: exclude `**/obj/**` in the
+Coverity project settings.
+
+## False positives (read and confirmed)
+
+| CID | Location | Reason |
+| --- | --- | --- |
+| 1690688 | `src/Client/Logic/Announcements/ProtonVPN.Client.Logic.Announcements.EntityMapping/PanelMapper.cs` `Map` | `leftEntity` is null-checked at the top; the later `?.` operators are redundant, not a dereference of null. |
+| 1690718 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsResolverBase.cs` `ObserveAbandonedResolveTask` | The continuation runs with `OnlyOnFaulted`, so `t.Exception` is never null. |
+
+## Data races (reviewed 2026-12-01)
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690693, 1690723 | `GuestHoleManager` | Fixed (see above). |
+| 1690720 | `KillSwitch.HandleKillSwitchModeChange` | Fixed (see above). |
+| 1690712 | `src/Client/Common/ProtonVPN.Client.Common.UI/ServerHealth/ServerHealthHistoryStore.cs` `Publish` | False positive. Every `EndpointHistory` field is accessed inside `lock (history)`; the event delegate is copied to a local and `_isDisposed` is `volatile`. |
+| 1690726 | `src/ProtonVPN.Service/SplitTunneling/FolderAppMonitor.cs` `PrepareRuleAsync` | False positive for data races: all shared state is under `_sync`. Minor real issue alongside: `_lifetimeCancellation.Token` is read outside the lock and `Dispose()` disposes it, so a request during shutdown gets `ObjectDisposedException` not the "service is stopping" result. Cosmetic; not changed. |
+
+## Resource leak (reviewed 2026-12-01)
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690715 | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `Run` | Intended. The `IDisposable` returned by `SentrySdk.Init` is discarded, but since Sentry .NET 3.31.0 disposing it is optional: the SDK flushes on normal exit and on unhandled exceptions (this repo uses 7.0.1). |
+| 1690677 | `src/Client/ProtonVPN.Client/Models/Connections/ServerPingSource.cs` `ProbeHealthAsync` | False positive. The only disposable, the linked `CancellationTokenSource`, is declared with `using`; the service caller comes from DI and is not owned here. |
+| 1690689 | `src/Client/ProtonVPN.Client/UI/Overlays/HumanVerification/HumanVerificationOverlayView.xaml.cs` constructor | False positive in effect. The only disposable created is the `HttpClient` from `HumanVerificationHttpClientFactory`, which wraps a shared handler with the default `disposeHandler: true`, so disposing it would dispose the shared handler. Left to the GC it holds no unmanaged state; the WebView itself is closed in `CleanupWebView`. |
+
+## Null dereference (reviewed 2026-12-01)
+
+Eight first-party reports; six more are in generated `obj/` code (above).
+1690694 and 1690697 are fixed and 1690688 and 1690718 are false positives
+(both above).
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690682 | `src/ProcessCommunication/Service/ProtonVPN.ProcessCommunication.Service/NamedPipeAuthorizationMiddleware.cs` `GetNamedPipe` | Safe as written. The reflection over Kestrel internals returns null if an ASP.NET Core update renames those types; the resulting exception is caught in `AuthorizeAsync`, logged, reported, and answered with 500, so the check fails closed. |
+| 1690701 | `src/Client/ProtonVPN.Client/UI/Main/Components/Banners/BannerViewModel.cs` `BeforeAnnouncementChange` | False positive. `_countdownTimer` is `readonly`, assigned in the constructor and dereferenced there; the later `?.` is redundant. |
+| 1690719 | `src/Client/ProtonVPN.Client/UI/Main/ServerBrowser/ServerBrowserRow.cs` `UpdateMeasurement` | False positive. `CurrentLoss` only has a value when it came from `aggregate?.PacketLossPercent`, so `aggregate!` is non-null there. |
+| 1690725 | `src/OperatingSystems/WebAuthn/ProtonVPN.OperatingSystems.WebAuthn/WebAuthnApi.cs` `AuthenticatorGetAssertion` | False positive. `ToManaged()` returns null only for an invalid handle, and `ApiHelper.Validate(result)` has already thrown on any failure `HRESULT`; the Win32 API returns `S_OK` only with an assertion. |
+
+## Not yet reviewed
+
+- Uncontrolled search path (1690681, 1690695, 1690704, 1690706, 1690711) in
+  `SystemProcesses` / `CommandLineCaller`: check whether executables are
+  launched by bare name from elevated processes.
+- Logically dead code (1690686, 1690687, 1690692, 1690696, 1690699, 1690707,
+  1690708, 1690724), missing base call (1690717), and the Low-impact Sigma
+  findings (hard-coded secret, insecure random, weak hash, unused value).
