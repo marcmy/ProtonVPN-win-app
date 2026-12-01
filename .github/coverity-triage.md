@@ -50,14 +50,24 @@ Coverity project settings.
 | 1690677 | `src/Client/ProtonVPN.Client/Models/Connections/ServerPingSource.cs` `ProbeHealthAsync` | False positive. The only disposable, the linked `CancellationTokenSource`, is declared with `using`; the service caller comes from DI and is not owned here. |
 | 1690689 | `src/Client/ProtonVPN.Client/UI/Overlays/HumanVerification/HumanVerificationOverlayView.xaml.cs` constructor | False positive in effect. The only disposable created is the `HttpClient` from `HumanVerificationHttpClientFactory`, which wraps a shared handler with the default `disposeHandler: true`, so disposing it would dispose the shared handler. Left to the GC it holds no unmanaged state; the WebView itself is closed in `CleanupWebView`. |
 
+## Null dereference (reviewed 2026-12-01)
+
+Eight first-party reports; six more are in generated `obj/` code (above).
+1690694 and 1690697 are fixed and 1690688 and 1690718 are false positives
+(both above).
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690682 | `src/ProcessCommunication/Service/ProtonVPN.ProcessCommunication.Service/NamedPipeAuthorizationMiddleware.cs` `GetNamedPipe` | Safe as written. The reflection over Kestrel internals returns null if an ASP.NET Core update renames those types; the resulting exception is caught in `AuthorizeAsync`, logged, reported, and answered with 500, so the check fails closed. |
+| 1690701 | `src/Client/ProtonVPN.Client/UI/Main/Components/Banners/BannerViewModel.cs` `BeforeAnnouncementChange` | False positive. `_countdownTimer` is `readonly`, assigned in the constructor and dereferenced there; the later `?.` is redundant. |
+| 1690719 | `src/Client/ProtonVPN.Client/UI/Main/ServerBrowser/ServerBrowserRow.cs` `UpdateMeasurement` | False positive. `CurrentLoss` only has a value when it came from `aggregate?.PacketLossPercent`, so `aggregate!` is non-null there. |
+| 1690725 | `src/OperatingSystems/WebAuthn/ProtonVPN.OperatingSystems.WebAuthn/WebAuthnApi.cs` `AuthenticatorGetAssertion` | False positive. `ToManaged()` returns null only for an invalid handle, and `ApiHelper.Validate(result)` has already thrown on any failure `HRESULT`; the Win32 API returns `S_OK` only with an assertion. |
+
 ## Not yet reviewed
 
 - Uncontrolled search path (1690681, 1690695, 1690704, 1690706, 1690711) in
   `SystemProcesses` / `CommandLineCaller`: check whether executables are
   launched by bare name from elevated processes.
-- Null reports in `NamedPipeAuthorizationMiddleware.GetNamedPipe` (1690682),
-  `WebAuthnApi.AuthenticatorGetAssertion` (1690725), `BannerViewModel`
-  (1690701), `ServerBrowserRow.UpdateMeasurement` (1690719).
 - Logically dead code (1690686, 1690687, 1690692, 1690696, 1690699, 1690707,
   1690708, 1690724), missing base call (1690717), and the Low-impact Sigma
   findings (hard-coded secret, insecure random, weak hash, unused value).
