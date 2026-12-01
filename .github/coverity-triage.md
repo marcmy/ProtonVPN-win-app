@@ -15,7 +15,7 @@ Status values:
 | CID | Location | Fix |
 | --- | --- | --- |
 | 1690694, 1690697 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolverBase.cs` `ResolveForHostAsync` | A null result from `DnsMessage.Parse()` now throws `DnsException` and is no longer dereferenced in `ParseDnsResponseMessage()`. |
-| 1690715 | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` | `Process.GetCurrentProcess()` in the `BeforeSend` hook is now disposed. |
+| (none) | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `BeforeSend` | `Process.GetCurrentProcess()` created a `Process` per event and never disposed it; now disposed. Found while reviewing CID 1690715, which itself is a false positive (see Resource leak below). |
 | 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
 | 1690720 | `src/ProtonVPN.Service/KillSwitch/KillSwitch.cs` `HandleKillSwitchModeChange` | Re-read `_lastVpnState` without the lock in each `case` guard, ignoring the snapshot the caller took; a concurrent state change could make every guard false and skip the firewall update. Now uses the snapshot. |
 
@@ -31,8 +31,6 @@ Coverity project settings.
 | CID | Location | Reason |
 | --- | --- | --- |
 | 1690688 | `src/Client/Logic/Announcements/ProtonVPN.Client.Logic.Announcements.EntityMapping/PanelMapper.cs` `Map` | `leftEntity` is null-checked at the top; the later `?.` operators are redundant, not a dereference of null. |
-| 1690677 | `src/Client/ProtonVPN.Client/Models/Connections/ServerPingSource.cs` `ProbeHealthAsync` | The linked `CancellationTokenSource` is declared with `using`. |
-| 1690689 | `src/Client/ProtonVPN.Client/UI/Overlays/HumanVerification/HumanVerificationOverlayView.xaml.cs` constructor | `HumanVerificationHttpClientFactory.GetHttpClient()` wraps a shared handler with `disposeHandler` defaulting to true, so disposing the client would break other users of that handler. Not disposing it is the safe choice; `HttpClient` holds no unmanaged state of its own. |
 | 1690718 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsResolverBase.cs` `ObserveAbandonedResolveTask` | The continuation runs with `OnlyOnFaulted`, so `t.Exception` is never null. |
 
 ## Data races (reviewed 2026-12-01)
@@ -43,6 +41,14 @@ Coverity project settings.
 | 1690720 | `KillSwitch.HandleKillSwitchModeChange` | Fixed (see above). |
 | 1690712 | `src/Client/Common/ProtonVPN.Client.Common.UI/ServerHealth/ServerHealthHistoryStore.cs` `Publish` | False positive. Every `EndpointHistory` field is accessed inside `lock (history)`; the event delegate is copied to a local and `_isDisposed` is `volatile`. |
 | 1690726 | `src/ProtonVPN.Service/SplitTunneling/FolderAppMonitor.cs` `PrepareRuleAsync` | False positive for data races: all shared state is under `_sync`. Minor real issue alongside: `_lifetimeCancellation.Token` is read outside the lock and `Dispose()` disposes it, so a request during shutdown gets `ObjectDisposedException` not the "service is stopping" result. Cosmetic; not changed. |
+
+## Resource leak (reviewed 2026-12-01)
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690715 | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `Run` | Intended. The `IDisposable` returned by `SentrySdk.Init` is discarded, but since Sentry .NET 3.31.0 disposing it is optional: the SDK flushes on normal exit and on unhandled exceptions (this repo uses 7.0.1). |
+| 1690677 | `src/Client/ProtonVPN.Client/Models/Connections/ServerPingSource.cs` `ProbeHealthAsync` | False positive. The only disposable, the linked `CancellationTokenSource`, is declared with `using`; the service caller comes from DI and is not owned here. |
+| 1690689 | `src/Client/ProtonVPN.Client/UI/Overlays/HumanVerification/HumanVerificationOverlayView.xaml.cs` constructor | False positive in effect. The only disposable created is the `HttpClient` from `HumanVerificationHttpClientFactory`, which wraps a shared handler with the default `disposeHandler: true`, so disposing it would dispose the shared handler. Left to the GC it holds no unmanaged state; the WebView itself is closed in `CleanupWebView`. |
 
 ## Not yet reviewed
 
