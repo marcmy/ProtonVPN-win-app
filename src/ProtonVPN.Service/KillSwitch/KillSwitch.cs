@@ -130,7 +130,7 @@ public class KillSwitch : IKillSwitch, IServiceSettingsAware, IStartable
         KillSwitchMode killSwitchMode = (KillSwitchMode)settings.KillSwitchMode;
         if (_killSwitchMode != killSwitchMode)
         {
-            HandleKillSwitchModeChange(killSwitchMode);
+            HandleKillSwitchModeChange(killSwitchMode, lastVpnState);
         }
         else
         {
@@ -150,20 +150,22 @@ public class KillSwitch : IKillSwitch, IServiceSettingsAware, IStartable
         }
     }
 
-    private void HandleKillSwitchModeChange(KillSwitchMode killSwitchMode)
+    // Uses the VPN state snapshot taken under _stateLock, so every case below sees the same state even if
+    // the VPN state changes concurrently.
+    private void HandleKillSwitchModeChange(KillSwitchMode killSwitchMode, VpnState lastVpnState)
     {
         switch (killSwitchMode)
         {
-            case KillSwitchMode.Off when _lastVpnState.Status != VpnStatus.Connected:
+            case KillSwitchMode.Off when lastVpnState.Status != VpnStatus.Connected:
                 _firewall.DisableLeakProtection();
                 break;
-            case KillSwitchMode.Off when _lastVpnState.Status == VpnStatus.Connected:
-            case KillSwitchMode.Soft when _lastVpnState.Status == VpnStatus.Connected:
+            case KillSwitchMode.Off when lastVpnState.Status == VpnStatus.Connected:
+            case KillSwitchMode.Soft when lastVpnState.Status == VpnStatus.Connected:
             case KillSwitchMode.Hard:
                 EnableLeakProtection();
                 break;
             case KillSwitchMode.Soft:
-                if (_lastVpnState.Error != VpnError.NoneKeepEnabledKillSwitch)
+                if (lastVpnState.Error != VpnError.NoneKeepEnabledKillSwitch)
                 {
                     _firewall.DisableLeakProtection();
                 }

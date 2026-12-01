@@ -50,7 +50,7 @@ public class GuestHoleManager : IGuestHoleManager,
     private TaskCompletionSource<bool>? _disconnectCompletionSource;
     private ConnectionStatus _lastVpnStatus = ConnectionStatus.Disconnected;
 
-    public bool IsActive => _isActive;
+    public bool IsActive => Volatile.Read(ref _isActive);
 
     public GuestHoleManager(
         ILogger logger,
@@ -72,11 +72,16 @@ public class GuestHoleManager : IGuestHoleManager,
 
         try
         {
-            _onConnectedFunc = onConnectedFunc;
-
             // Run continuations asynchronously so TrySetResult completes the Task first, and the code awaiting it in
             // ExecuteAsync resumes later instead of immediately inside Receive/HandleDisconnection.
-            _tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Keep a local reference: a status change can complete and clear _tcs on another thread while
+            // ConnectToGuestHoleAsync is still running.
+            TaskCompletionSource<Result?> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            lock (_disconnectSync)
+            {
+                _onConnectedFunc = onConnectedFunc;
+                _tcs = tcs;
+            }
 
             SetStatus(true);
 
@@ -84,7 +89,7 @@ public class GuestHoleManager : IGuestHoleManager,
             {
                 await _guestHoleConnector.ConnectToGuestHoleAsync();
 
-                Result? result = await _tcs.Task.WaitAsync(cancellationToken);
+                Result? result = await tcs.Task.WaitAsync(cancellationToken);
                 if (result is null)
                 {
                     await DisconnectAsync();
@@ -189,33 +194,39 @@ public class GuestHoleManager : IGuestHoleManager,
 
     private async Task HandleConnectionStatusChangedAsync(ConnectionStatusChangedMessage message)
     {
-        if (!_isActive)
+        // Status messages can arrive on different threads. Check and record the status atomically so the same
+        // transition is never handled twice, and capture the action so a concurrent completion can't clear it
+        // while it's about to run.
+        Func<Task<Result>>? onConnectedFunc = null;
+        lock (_disconnectSync)
         {
-            return;
-        }
+            if (!_isActive || _lastVpnStatus == message.ConnectionStatus)
+            {
+                return;
+            }
 
-        if (_lastVpnStatus == message.ConnectionStatus)
-        {
-            return;
-        }
+            _lastVpnStatus = message.ConnectionStatus;
 
-        _lastVpnStatus = message.ConnectionStatus;
-
-        switch (message.ConnectionStatus)
-        {
-            case ConnectionStatus.Connected when _tcs is not null &&
-                                                 _onConnectedFunc is not null:
-                _logger.Info<GuestHoleLog>("Connected to guest hole");
-
-                lock (_disconnectSync)
+            if (message.ConnectionStatus == ConnectionStatus.Connected && _tcs is not null)
+            {
+                onConnectedFunc = _onConnectedFunc;
+                if (onConnectedFunc is not null)
                 {
                     _wasConnected = true;
                 }
+            }
+        }
+
+        switch (message.ConnectionStatus)
+        {
+            case ConnectionStatus.Connected when onConnectedFunc is not null:
+                _logger.Info<GuestHoleLog>("Connected to guest hole");
+
                 Result? result;
                 try
                 {
                     await Task.Delay(CONNECTED_FUNC_DELAY_IN_MS);
-                    result = await _onConnectedFunc();
+                    result = await onConnectedFunc();
                 }
                 catch (Exception e)
                 {
@@ -269,18 +280,23 @@ public class GuestHoleManager : IGuestHoleManager,
 
     private void SetTaskCompletionSourceResult(Result? result)
     {
-        if (_tcs is null)
-        {
-            return;
-        }
-
-        _tcs.TrySetResult(result);
-        _tcs = null;
-        _onConnectedFunc = null;
+        // Called from both the connected path and HandleDisconnection, which can run on different threads.
+        // Take ownership of the completion source under the lock so only one caller completes it.
+        TaskCompletionSource<Result?>? tcs;
         lock (_disconnectSync)
         {
+            tcs = _tcs;
+            if (tcs is null)
+            {
+                return;
+            }
+
+            _tcs = null;
+            _onConnectedFunc = null;
             _wasConnected = false;
         }
+
+        tcs.TrySetResult(result);
     }
 
     public async Task DisconnectAsync()
