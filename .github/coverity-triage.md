@@ -13,7 +13,7 @@ Status values:
 ## Fixed
 
 | CID | Location | Fix |
-|-----|----------|-----|
+| --- | --- | --- |
 | 1690694, 1690697 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolverBase.cs` `ResolveForHostAsync` | A null result from `DnsMessage.Parse()` now throws `DnsException` and is no longer dereferenced in `ParseDnsResponseMessage()`. |
 | 1690715 | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` | `Process.GetCurrentProcess()` in the `BeforeSend` hook is now disposed. |
 | 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
@@ -29,7 +29,7 @@ Coverity project settings.
 ## False positives (read and confirmed)
 
 | CID | Location | Reason |
-|-----|----------|--------|
+| --- | --- | --- |
 | 1690688 | `src/Client/Logic/Announcements/ProtonVPN.Client.Logic.Announcements.EntityMapping/PanelMapper.cs` `Map` | `leftEntity` is null-checked at the top; the later `?.` operators are redundant, not a dereference of null. |
 | 1690677 | `src/Client/ProtonVPN.Client/Models/Connections/ServerPingSource.cs` `ProbeHealthAsync` | The linked `CancellationTokenSource` is declared with `using`. |
 | 1690689 | `src/Client/ProtonVPN.Client/UI/Overlays/HumanVerification/HumanVerificationOverlayView.xaml.cs` constructor | `HumanVerificationHttpClientFactory.GetHttpClient()` wraps a shared handler with `disposeHandler` defaulting to true, so disposing the client would break other users of that handler. Not disposing it is the safe choice; `HttpClient` holds no unmanaged state of its own. |
@@ -38,7 +38,7 @@ Coverity project settings.
 ## Data races (reviewed 2026-12-01)
 
 | CID | Location | Verdict |
-|-----|----------|---------|
+| --- | --- | --- |
 | 1690693, 1690723 | `GuestHoleManager` | Fixed (see above). |
 | 1690720 | `KillSwitch.HandleKillSwitchModeChange` | Fixed (see above). |
 | 1690712 | `src/Client/Common/ProtonVPN.Client.Common.UI/ServerHealth/ServerHealthHistoryStore.cs` `Publish` | False positive. Every `EndpointHistory` field is accessed inside `lock (history)`; the event delegate is copied to a local and `_isDisposed` is `volatile`. |
