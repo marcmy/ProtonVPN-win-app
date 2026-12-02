@@ -79,6 +79,7 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
     public partial string HealthLossCount { get; set; } = string.Empty;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HealthFooterStatus))]
     public partial string HealthStatus { get; set; } = "Checking…";
 
     [ObservableProperty]
@@ -88,7 +89,14 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
     public partial string HealthRoute { get; set; } = "Physical adapter (direct)";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HealthFooterStatus))]
     public partial string HealthLastChecked { get; set; } = "Waiting for first check";
+
+    // Single-line footer text so a transient status never adds or removes a line on the card.
+    public string HealthFooterStatus =>
+        string.IsNullOrEmpty(HealthStatus) || HealthStatus == HealthLastChecked
+            ? HealthLastChecked
+            : $"{HealthLastChecked} · {HealthStatus}";
 
     [ObservableProperty]
     public partial bool IsHealthChecking { get; set; } = true;
@@ -414,11 +422,12 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
     {
         CurrentServerHealthSnapshot = snapshot;
         ServerHealthPresentation presentation = ServerHealthPresentation.FromSnapshot(snapshot);
-        HealthGrade = presentation.GradeText;
+        // The grade pill has a fixed width; keep its text short and leave the full status for the footer.
+        HealthGrade = presentation.ActiveBarCount == 0 && snapshot.IsChecking ? "Refreshing…" : presentation.GradeText;
         HealthLatency = presentation.LatencyText;
         HealthPacketLoss = presentation.PacketLossText;
         HealthLossCount = presentation.LossCountText;
-        HealthStatus = presentation.StatusText == presentation.GradeText ? string.Empty : presentation.StatusText;
+        HealthStatus = presentation.StatusText == HealthGrade ? string.Empty : presentation.StatusText;
         InvalidateCurrentServerDetails();
         HealthRoute = presentation.RouteText;
         HealthLastChecked = presentation.LastCheckedText;

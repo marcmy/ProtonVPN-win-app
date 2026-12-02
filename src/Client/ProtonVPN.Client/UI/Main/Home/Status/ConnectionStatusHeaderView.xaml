@@ -36,7 +36,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
             <Border x:Name="CurrentServerHealthPanel"
                     MaxWidth="660"
                     Padding="12,8"
-                    HorizontalAlignment="Center"
+                    HorizontalAlignment="Stretch"
                     Background="{ThemeResource BackgroundNormColorBrush}"
                     BorderBrush="{ThemeResource BorderWeakColorBrush}"
                     BorderThickness="1"
@@ -69,33 +69,46 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                         <TextBlock Grid.Column="0"
                                    VerticalAlignment="Center"
                                    Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                   Text="Current server health" />
+                                   Text="Current server health"
+                                   TextWrapping="NoWrap" />
 
                         <TextBlock Grid.Column="1"
                                    VerticalAlignment="Center"
                                    Foreground="{ThemeResource TextWeakColorBrush}"
                                    Style="{ThemeResource BodyTextBlockStyle}"
                                    Text="{x:Bind ViewModel.CurrentServerName}"
-                                   TextTrimming="CharacterEllipsis" />
+                                   TextTrimming="CharacterEllipsis"
+                                   TextWrapping="NoWrap" />
 
+                        <!--  Fixed-size pill: the grade text and refresh spinner change without resizing the card.  -->
                         <Border x:Name="HealthGradePill"
                                 Grid.Column="2"
+                                Width="150"
+                                Height="24"
                                 Padding="7,2"
                                 Background="{ThemeResource BackgroundWeakColorBrush}"
                                 CornerRadius="7">
-                            <StackPanel Orientation="Horizontal"
-                                        Spacing="4">
+                            <Grid ColumnSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="10" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
                                 <ProgressRing x:Name="HealthRefreshSpinner"
+                                              Grid.Column="0"
                                               Width="10"
                                               Height="10"
+                                              VerticalAlignment="Center"
                                               IsActive="False"
-                                              Visibility="Collapsed" />
+                                              Opacity="0" />
                                 <TextBlock x:Name="HealthGradeText"
+                                           Grid.Column="1"
                                            VerticalAlignment="Center"
                                            Foreground="{ThemeResource TextWeakColorBrush}"
                                            Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                           Text="{x:Bind ViewModel.HealthGrade}" />
-                            </StackPanel>
+                                           Text="{x:Bind ViewModel.HealthGrade}"
+                                           TextTrimming="CharacterEllipsis"
+                                           TextWrapping="NoWrap" />
+                            </Grid>
                         </Border>
                     </Grid>
 
@@ -104,8 +117,8 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="112" />
+                            <ColumnDefinition Width="72" />
                         </Grid.ColumnDefinitions>
 
                         <StackPanel Grid.Column="0"
@@ -148,36 +161,45 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                     Spacing="0">
                             <TextBlock FontSize="16"
                                        FontWeight="SemiBold"
-                                       Text="{x:Bind ViewModel.HealthLatency}" />
+                                       Text="{x:Bind ViewModel.HealthLatency}"
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
                             <TextBlock FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
                                        Text="Latency" />
                         </StackPanel>
 
+                        <!--  The loss count line is always reserved so the card height stays constant.  -->
                         <StackPanel Grid.Column="2"
-                                    MinWidth="85"
                                     VerticalAlignment="Center"
                                     Spacing="0">
                             <TextBlock Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                       Text="{x:Bind ViewModel.HealthPacketLoss}" />
+                                       Text="{x:Bind ViewModel.HealthPacketLoss}"
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
                             <TextBlock FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
-                                       Text="Recent ICMP loss" />
-                            <TextBlock FontSize="12"
+                                       Text="Recent ICMP loss"
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
+                            <TextBlock Height="16"
+                                       FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
                                        Text="{x:Bind ViewModel.HealthLossCount}"
-                                       Visibility="{x:Bind ViewModel.HealthLossCount, Converter={StaticResource StringVisibilityConverter}}" />
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
                         </StackPanel>
 
                         <StackPanel Grid.Column="3"
-                                    MinWidth="44"
                                     VerticalAlignment="Center"
                                     Spacing="0">
                             <TextBlock Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                       Text="{x:Bind ViewModel.HealthLoad}" />
+                                       Text="{x:Bind ViewModel.HealthLoad}"
+                                       TextWrapping="NoWrap" />
                             <TextBlock FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
-                                       Text="Server load" />
+                                       Text="Server load"
+                                       TextWrapping="NoWrap" />
                         </StackPanel>
                     </Grid>
 
@@ -188,22 +210,26 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                             <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
 
-                        <StackPanel Grid.Column="0"
-                                    VerticalAlignment="Center">
-                            <TextBlock FontSize="12"
-                                       Foreground="{ThemeResource TextWeakColorBrush}"
-                                       Text="{x:Bind ViewModel.HealthStatus}"
-                                       TextWrapping="Wrap"
-                                       Visibility="{x:Bind ViewModel.HealthStatus, Converter={StaticResource StringVisibilityConverter}}" />
-                            <TextBlock FontSize="12"
+                        <!--  Two fixed single-line rows; status is shown inline so it never adds or removes a line.  -->
+                        <Grid Grid.Column="0"
+                              VerticalAlignment="Center">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="16" />
+                                <RowDefinition Height="16" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0"
+                                       FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
                                        Text="{x:Bind ViewModel.HealthRoute}"
-                                       TextTrimming="CharacterEllipsis" />
-                            <TextBlock FontSize="12"
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
+                            <TextBlock Grid.Row="1"
+                                       FontSize="12"
                                        Foreground="{ThemeResource TextWeakColorBrush}"
-                                       Text="{x:Bind ViewModel.HealthLastChecked}"
-                                       TextWrapping="Wrap" />
-                        </StackPanel>
+                                       Text="{x:Bind ViewModel.HealthFooterStatus}"
+                                       TextTrimming="CharacterEllipsis"
+                                       TextWrapping="NoWrap" />
+                        </Grid>
 
                         <Button Grid.Column="1"
                                 Padding="8,4"
@@ -334,7 +360,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                     </VisualState.StateTriggers>
                     <VisualState.Setters>
                         <Setter Target="HealthRefreshSpinner.IsActive" Value="True" />
-                        <Setter Target="HealthRefreshSpinner.Visibility" Value="Visible" />
+                        <Setter Target="HealthRefreshSpinner.Opacity" Value="1" />
                     </VisualState.Setters>
                 </VisualState>
 
