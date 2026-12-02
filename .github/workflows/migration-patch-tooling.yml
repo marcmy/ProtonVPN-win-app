@@ -11,6 +11,8 @@ on:
       - 'scripts/Install-ProtonVPN*.ps1'
       - scripts/New-ProtonVPNPatchSfx.ps1
   pull_request:
+    paths-ignore:
+      - '.github/coverity-triage.md'
     branches:
       - migration/staging
       - marc/proton-main
