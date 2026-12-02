@@ -14,7 +14,7 @@ Status values:
 
 | CID | Location | Fix |
 | --- | --- | --- |
-| 1690694, 1690697 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolverBase.cs` `ResolveForHostAsync` | A null result from `DnsMessage.Parse()` now throws `DnsException` and is no longer dereferenced in `ParseDnsResponseMessage()`. |
+| (none) | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolverBase.cs` `ResolveForHostAsync` | A null result from `DnsMessage.Parse()` now throws `DnsException` and is no longer dereferenced in `ParseDnsResponseMessage()`. Found while reviewing CIDs 1690694 and 1690697; this is a separate potential null dereference, not the reported nullable TTL issue. |
 | (none) | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `BeforeSend` | `Process.GetCurrentProcess()` created a `Process` per event and never disposed it; now disposed. Found while reviewing CID 1690715, which itself is a false positive (see Resource leak below). |
 | 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
 | 1690720 | `src/ProtonVPN.Service/KillSwitch/KillSwitch.cs` `HandleKillSwitchModeChange` | Re-read `_lastVpnState` without the lock in each `case` guard, ignoring the snapshot the caller took; a concurrent state change could make every guard false and skip the firewall update. Now uses the snapshot. |
@@ -32,6 +32,8 @@ Coverity project settings.
 | --- | --- | --- |
 | 1690688 | `src/Client/Logic/Announcements/ProtonVPN.Client.Logic.Announcements.EntityMapping/PanelMapper.cs` `Map` | `leftEntity` is null-checked at the top; the later `?.` operators are redundant, not a dereference of null. |
 | 1690718 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsResolverBase.cs` `ObserveAbandonedResolveTask` | The continuation runs with `OnlyOnFaulted`, so `t.Exception` is never null. |
+| 1690694 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsTxtRecordsResolver.cs` `ParseDnsResponseMessage` | False positive (trace reviewed 2026-12-02). A null TTL is intentionally passed to `CreateDnsResponseWithAlternativeHosts`; `DnsResolverBase.GetTimeToLiveOrDefault` uses the default TTL with jitter when the nullable value is null or zero, and reads `.Value` only otherwise. |
+| 1690697 | `src/Dns/ProtonVPN.Dns/Resolvers/DnsOverHttpsResolver.cs` `ParseDnsResponseMessage` | False positive (trace reviewed 2026-12-02). Same nullable TTL handling via `CreateDnsResponseWithIpAddresses` and `DnsResolverBase.GetTimeToLiveOrDefault`. The `is null or 0` guard prevents nullable unwrapping on the null path. |
 
 ## Data races (reviewed 2026-12-01)
 
@@ -53,8 +55,8 @@ Coverity project settings.
 ## Null dereference (reviewed 2026-12-01)
 
 Eight first-party reports; six more are in generated `obj/` code (above).
-1690694 and 1690697 are fixed and 1690688 and 1690718 are false positives
-(both above).
+1690694, 1690697, 1690688 and 1690718 are confirmed false positives
+(see above).
 
 | CID | Location | Verdict |
 | --- | --- | --- |
