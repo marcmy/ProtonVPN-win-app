@@ -12,7 +12,7 @@ on:
       - scripts/New-ProtonVPNPatchSfx.ps1
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches:
       - migration/staging
       - marc/proton-main

@@ -19,7 +19,7 @@ on:
         default: false
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches:
       - marc/proton-main
     types:

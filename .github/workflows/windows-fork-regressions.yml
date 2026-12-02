@@ -3,7 +3,7 @@ name: Windows fork regression tests
 on:
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches:
       - marc/proton-main
     types:

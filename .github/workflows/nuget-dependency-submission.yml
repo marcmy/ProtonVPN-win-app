@@ -14,7 +14,7 @@ on:
       - '.github/scripts/submit-nuget-snapshot.py'
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches: [marc/proton-main]
   workflow_dispatch:
   schedule:

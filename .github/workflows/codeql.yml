@@ -9,11 +9,11 @@ on:
   workflow_dispatch:
   push:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches: [marc/proton-main]
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches: [marc/proton-main]
   schedule:
     - cron: '31 6 * * 2'

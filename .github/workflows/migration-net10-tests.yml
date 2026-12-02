@@ -3,13 +3,13 @@ name: Proton VPN .NET 10 VSTest
 on:
   push:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches:
       - migration/staging
       - marc/proton-main
   pull_request:
     paths-ignore:
-      - '.github/coverity-triage.md'
+      - '**/*.md'
     branches:
       - migration/staging
       - marc/proton-main
