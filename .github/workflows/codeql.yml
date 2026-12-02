@@ -8,8 +8,12 @@ name: CodeQL advanced Windows / Python
 on:
   workflow_dispatch:
   push:
+    paths-ignore:
+      - '**/*.md'
     branches: [marc/proton-main]
   pull_request:
+    paths-ignore:
+      - '**/*.md'
     branches: [marc/proton-main]
   schedule:
     - cron: '31 6 * * 2'

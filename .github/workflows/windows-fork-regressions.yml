@@ -2,6 +2,8 @@ name: Windows fork regression tests
 
 on:
   pull_request:
+    paths-ignore:
+      - '**/*.md'
     branches:
       - marc/proton-main
     types:

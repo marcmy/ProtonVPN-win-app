@@ -18,6 +18,8 @@ on:
         required: true
         default: false
   pull_request:
+    paths-ignore:
+      - '**/*.md'
     branches:
       - marc/proton-main
     types:

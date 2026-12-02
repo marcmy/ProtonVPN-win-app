@@ -13,6 +13,8 @@ on:
       - '.github/scripts/restore-nuget-lockfiles.ps1'
       - '.github/scripts/submit-nuget-snapshot.py'
   pull_request:
+    paths-ignore:
+      - '**/*.md'
     branches: [marc/proton-main]
   workflow_dispatch:
   schedule:
