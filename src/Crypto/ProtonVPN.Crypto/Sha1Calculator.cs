@@ -27,11 +27,11 @@ public class Sha1Calculator : ISha1Calculator
 {
     private const string LOWERCASE_HEXADECIMAL_FORMAT = "x2";
 
-    private readonly SHA1 _sha1 = SHA1.Create();
-
     public string Hash(string input)
     {
-        byte[] bytes = _sha1.ComputeHash(Encoding.UTF8.GetBytes(input));
+        // The static HashData is thread-safe; a shared SHA1 instance is not,
+        // and this class is registered as a singleton.
+        byte[] bytes = SHA1.HashData(Encoding.UTF8.GetBytes(input));
 
         StringBuilder builder = new(bytes.Length * 2);
         foreach (byte b in bytes)

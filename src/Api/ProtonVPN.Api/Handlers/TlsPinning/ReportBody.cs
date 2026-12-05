@@ -41,15 +41,17 @@ namespace ProtonVPN.Api.Handlers.TlsPinning
 
         public ReportBody Value()
         {
-            _hash = GetCertChainHash(_chain);
-
+            // The hash must be set on the returned instance: that is the one
+            // passed to IReportClient.Send(), and CachingReportClient
+            // deduplicates reports by it.
             return new ReportBody
             {
                 DateTime = System.DateTime.UtcNow.ToString("s", System.Globalization.CultureInfo.InvariantCulture),
                 Hostname = _uri.Host,
                 Port = _uri.Port,
                 ValidatedCertificateChain = _chain,
-                KnownPins = _knownPins
+                KnownPins = _knownPins,
+                _hash = GetCertChainHash(_chain),
             };
         }
 
@@ -75,18 +77,10 @@ namespace ProtonVPN.Api.Handlers.TlsPinning
         [JsonProperty(PropertyName = "known-pins")]
         public List<string> KnownPins { get; private set; }
 
-        private string GetCertChainHash(IReadOnlyList<string> chain)
+        private static string GetCertChainHash(IReadOnlyList<string> chain)
         {
-            StringBuilder stringBuilder = new();
-            foreach (string cert in chain)
-            {
-                stringBuilder.Append(cert);
-            }
-
-            using (MD5 md5 = MD5.Create())
-            {
-                return md5.ComputeHash(Encoding.ASCII.GetBytes(stringBuilder.ToString())).ToString();
-            }
+            // A deduplication key, not a security check.
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(chain))));
         }
     }
 }

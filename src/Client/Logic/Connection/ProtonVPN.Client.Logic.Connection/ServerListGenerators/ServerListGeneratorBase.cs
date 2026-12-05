@@ -32,8 +32,6 @@ namespace ProtonVPN.Client.Logic.Connection.ServerListGenerators;
 
 public abstract partial class ServerListGeneratorBase
 {
-    protected readonly Random Random = new();
-
     protected readonly ISettings Settings;
     protected readonly IServersLoader ServersLoader;
     protected readonly IExclusionChecker ExclusionChecker;
@@ -115,7 +113,7 @@ public abstract partial class ServerListGeneratorBase
     {
         return server.Servers
             .Where(s => s.IsAvailable(preferredProtocols))
-            .OrderBy(_ => Random.Next())
+            .OrderBy(_ => Random.Shared.Next())
             .Take(MaxPhysicalServersPerLogical) ?? [];
     }
 }

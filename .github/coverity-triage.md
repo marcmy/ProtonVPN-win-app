@@ -19,6 +19,9 @@ Status values:
 | 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
 | 1690720 | `src/ProtonVPN.Service/KillSwitch/KillSwitch.cs` `HandleKillSwitchModeChange` | Re-read `_lastVpnState` without the lock in each `case` guard, ignoring the snapshot the caller took; a concurrent state change could make every guard false and skip the firewall update. Now uses the snapshot. |
 | 1690681, 1690695, 1690704, 1690706, 1690711 | `src/ProtonVPN.Common.Legacy/OS/Processes/SystemProcesses.cs`, `src/OperatingSystems/Processes/ProtonVPN.OperatingSystems.Processes/CommandLineCaller.cs` | Every launcher started `cmd.exe` by bare name, which Windows resolves in the application and current directories before `System32`, and `cmd.exe` in turn resolves the programs its commands name (`sc`, `route`, `netsh`) in its current directory first. A planted `cmd.exe` or `sc.bat` in the client's working directory would run instead; through `CommandLineCaller.ExecuteElevated` (used by `Service` for `sc config`) it would run elevated once the user accepted the UAC prompt. `cmd.exe` is now started from `Environment.SystemDirectory` by full path, and with `System32` as its working directory wherever it runs external programs. The unelevated `Execute` (only `start` with a full path, from `AppExitInvoker`) keeps its working directory so the restarted client's is unchanged. |
+| 1690698 | `src/Api/ProtonVPN.Api/Handlers/TlsPinning/ReportBody.cs`, `CachingReportClient.cs` | TLS-pinning failure reports were deduplicated by a hash that never worked. `GetCertChainHash()` returned `byte[].ToString()` (always `"System.Byte[]"`), and `Value()` stored it on the original object but returned a new `ReportBody` whose hash was null. `CachingReportClient` therefore treated every report as a duplicate of the first, and sent only one pin-failure report per process, whatever the host or chain. The returned object now carries a real hex digest (SHA-256; it is a dedup key, not a security check), and the cache is a `HashSet` under a lock, because validation can run on several threads. Regression test: `CachingReportClientTest`. |
+| 1690680, 1690705, 1690709 | `src/Common/ProtonVPN.Common.Core/Extensions/TimeSpanExtensions.cs`, `ConnectionManager.cs`, `ServerListGeneratorBase.cs` | Not security uses (retry/TTL jitter, server shuffling), but each was one `System.Random` shared by a singleton or a static, and `Random` is not thread-safe. `AddJitter` is called concurrently by API retries and DNS resolution; concurrent use can corrupt the generator so that it returns 0 forever, silently removing the jitter. Now `Random.Shared`. |
+| 1690714 | `src/Crypto/ProtonVPN.Crypto/Sha1Calculator.cs` | SHA-1 is kept on purpose: the hash names existing per-user files, so changing the algorithm would orphan them, and it is not a security check. But the singleton shared one `SHA1` instance, which is not thread-safe; now the static `SHA1.HashData`. |
 
 ## Generated code (exclude, do not patch)
 
@@ -87,7 +90,17 @@ calls `InvalidateAllProperties()`; this override replaces that with a targeted
 refresh (`IsActive`, then either `FetchItems()` or the active-connection,
 maintenance and restriction updates). No class in between overrides it.
 
+## Low-impact Sigma findings (reviewed 2026-12-05)
+
+The fixed ones are listed under "Fixed". The rest are false positives.
+
+| CID | Location | Reason |
+| --- | --- | --- |
+| 1690679 | `src/Configurations/ProtonVPN.Configurations/Defaults/DefaultConfiguration.cs` | "Hard-coded secret": the server-validation public key and the published guest-hole password (`guest`). Neither is a secret. |
+| 1690683 | `src/OperatingSystems/WebAuthn/ProtonVPN.OperatingSystems.WebAuthn/PInvoke.cs` | WebAuthn API constant names (`hmac-secret`, `public-key`). |
+| 1690691 | `src/Client/Common/ProtonVPN.Client.Common.UI/Controls/ScramblingTextControl.xaml.cs` | A text animation; per-control instance used only on the UI thread. |
+| 1690722 | `src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs` `Add` | The `staleAddresses = []` initializer is always overwritten before the only read. Harmless. |
+
 ## Not yet reviewed
 
-- The Low-impact Sigma findings (hard-coded secret, insecure random, weak
-  hash, unused value).
+Nothing outstanding as of the 2026-12-05 scan.
