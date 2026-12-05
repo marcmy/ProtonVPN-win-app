@@ -31,6 +31,18 @@ public class SystemProcesses : IOsProcesses
 {
     private readonly ILogger _logger;
 
+    // Start cmd.exe from System32 by full path, and run it there. A bare "cmd.exe" is looked
+    // up in the application and current directories before System32, and cmd.exe itself
+    // resolves the programs its command names (e.g. route) in its current directory first,
+    // so a planted cmd.exe or command there would run instead.
+    private static string CmdPath => Path.Combine(Environment.SystemDirectory, "cmd.exe");
+
+    private static ProcessStartInfo CmdStartInfo(ProcessStartInfo info)
+    {
+        info.WorkingDirectory = Environment.SystemDirectory;
+        return info;
+    }
+
     public SystemProcesses(ILogger logger)
     {
         _logger = logger;
@@ -73,7 +85,7 @@ public class SystemProcesses : IOsProcesses
     {
         return new CmdOutputProcess(_logger, new Process
         {
-            StartInfo = new ProcessStartInfo("cmd.exe", arguments ?? System.Array.Empty<string>()).NoRedirectInfo(),
+            StartInfo = CmdStartInfo(new ProcessStartInfo(CmdPath, arguments ?? System.Array.Empty<string>()).NoRedirectInfo()),
         });
     }
 
@@ -87,7 +99,7 @@ public class SystemProcesses : IOsProcesses
     {
         return new CmdOutputProcess(_logger, new Process
         {
-            StartInfo = new ProcessStartInfo("cmd.exe", arguments).NoRedirectInfo()
+            StartInfo = CmdStartInfo(new ProcessStartInfo(CmdPath, arguments).NoRedirectInfo())
         });
     }
 
@@ -95,7 +107,7 @@ public class SystemProcesses : IOsProcesses
     {
         return new CmdOutputProcess(_logger, new Process
         {
-            StartInfo = new ProcessStartInfo("cmd.exe", arguments).ElevatedInfo()
+            StartInfo = CmdStartInfo(new ProcessStartInfo(CmdPath, arguments).ElevatedInfo())
         });
     }
 
