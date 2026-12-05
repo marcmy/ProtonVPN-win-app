@@ -28,6 +28,11 @@ public class CommandLineCaller : ICommandLineCaller
 {
     private const int PROCESS_TIMEOUT_IN_MILLISECONDS = 1000;
 
+    // Start cmd.exe from System32 by full path. A bare "cmd.exe" is looked up in the
+    // application and current directories before System32, so a planted cmd.exe there
+    // would run instead (elevated, after the UAC prompt, for ExecuteElevated).
+    private static string CmdPath => Path.Combine(Environment.SystemDirectory, "cmd.exe");
+
     private readonly ILogger _logger;
 
     public CommandLineCaller(ILogger logger)
@@ -55,7 +60,7 @@ public class CommandLineCaller : ICommandLineCaller
         {
             Process process = new()
             {
-                StartInfo = new ProcessStartInfo("cmd.exe", arguments)
+                StartInfo = new ProcessStartInfo(CmdPath, arguments)
                 {
                     UseShellExecute = true,
                     WindowStyle = ProcessWindowStyle.Hidden
@@ -65,6 +70,9 @@ public class CommandLineCaller : ICommandLineCaller
             if (isElevated)
             {
                 process.StartInfo.Verb = "runas";
+                // cmd.exe resolves the programs its command names (e.g. sc) in its current
+                // directory first, so run elevated commands from System32.
+                process.StartInfo.WorkingDirectory = Environment.SystemDirectory;
             }
             process.Start();
             process.WaitForExit(PROCESS_TIMEOUT_IN_MILLISECONDS);
@@ -81,7 +89,10 @@ public class CommandLineCaller : ICommandLineCaller
     {
         ProcessStartInfo startInfo = new()
         {
-            FileName = "cmd.exe",
+            FileName = CmdPath,
+            // cmd.exe resolves the programs its commands name (e.g. netsh) in its current
+            // directory first, so run them from System32.
+            WorkingDirectory = Environment.SystemDirectory,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = false,

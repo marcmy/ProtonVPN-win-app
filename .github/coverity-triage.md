@@ -18,6 +18,7 @@ Status values:
 | (none) | `src/IssueReporting/ProtonVPN.IssueReporting/SentryInitializer.cs` `BeforeSend` | `Process.GetCurrentProcess()` created a `Process` per event and never disposed it; now disposed. Found while reviewing CID 1690715, which itself is a false positive (see Resource leak below). |
 | 1690693, 1690723 | `src/Client/Logic/Connection/ProtonVPN.Client.Logic.Connection/GuestHole/GuestHoleManager.cs` | `_tcs` was checked, completed and cleared without a lock from both the connected path and `HandleDisconnection`, so two callers could race into a `NullReferenceException`; `ExecuteAsync` also re-read `_tcs` after awaiting `ConnectToGuestHoleAsync()`, when a Disconnected status may already have cleared it. The status dedupe (`_lastVpnStatus`) is now check-and-set under `_disconnectSync`, `_tcs` is taken and cleared under the lock, `ExecuteAsync` keeps a local reference, and `IsActive` uses `Volatile.Read`. |
 | 1690720 | `src/ProtonVPN.Service/KillSwitch/KillSwitch.cs` `HandleKillSwitchModeChange` | Re-read `_lastVpnState` without the lock in each `case` guard, ignoring the snapshot the caller took; a concurrent state change could make every guard false and skip the firewall update. Now uses the snapshot. |
+| 1690681, 1690695, 1690704, 1690706, 1690711 | `src/ProtonVPN.Common.Legacy/OS/Processes/SystemProcesses.cs`, `src/OperatingSystems/Processes/ProtonVPN.OperatingSystems.Processes/CommandLineCaller.cs` | Every launcher started `cmd.exe` by bare name, which Windows resolves in the application and current directories before `System32`, and `cmd.exe` in turn resolves the programs its commands name (`sc`, `route`, `netsh`) in its current directory first. A planted `cmd.exe` or `sc.bat` in the client's working directory would run instead; through `CommandLineCaller.ExecuteElevated` (used by `Service` for `sc config`) it would run elevated once the user accepted the UAC prompt. `cmd.exe` is now started from `Environment.SystemDirectory` by full path, and with `System32` as its working directory wherever it runs external programs. The unelevated `Execute` (only `start` with a full path, from `AppExitInvoker`) keeps its working directory so the restarted client's is unchanged. |
 
 ## Generated code (exclude, do not patch)
 
@@ -67,9 +68,6 @@ Eight first-party reports; six more are in generated `obj/` code (above).
 
 ## Not yet reviewed
 
-- Uncontrolled search path (1690681, 1690695, 1690704, 1690706, 1690711) in
-  `SystemProcesses` / `CommandLineCaller`: check whether executables are
-  launched by bare name from elevated processes.
 - Logically dead code (1690686, 1690687, 1690692, 1690696, 1690699, 1690707,
   1690708, 1690724), missing base call (1690717), and the Low-impact Sigma
   findings (hard-coded secret, insecure random, weak hash, unused value).
