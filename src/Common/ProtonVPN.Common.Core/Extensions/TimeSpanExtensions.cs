@@ -21,8 +21,6 @@ namespace ProtonVPN.Common.Core.Extensions;
 
 public static class TimeSpanExtensions
 {
-    private static readonly Random _random = new();
-
     public static TimeSpan AddJitter(this TimeSpan value, double deviation)
     {
         if (value == TimeSpan.Zero || deviation == 0d)
@@ -30,7 +28,7 @@ public static class TimeSpanExtensions
             return value;
         }
 
-        return AddJitter(value, deviation, _random.NextDouble());
+        return AddJitter(value, deviation, Random.Shared.NextDouble());
     }
 
     public static TimeSpan AddJitter(TimeSpan value, double deviation, double randomValue)

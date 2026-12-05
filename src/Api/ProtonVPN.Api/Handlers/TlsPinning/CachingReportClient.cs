@@ -23,7 +23,8 @@ namespace ProtonVPN.Api.Handlers.TlsPinning
 {
     public class CachingReportClient : IReportClient
     {
-        private readonly List<string> _cache = new();
+        private readonly HashSet<string> _cache = new();
+        private readonly object _lock = new();
 
         private readonly IReportClient _origin;
 
@@ -34,13 +35,15 @@ namespace ProtonVPN.Api.Handlers.TlsPinning
 
         public void Send(ReportBody body)
         {
-            string hash = body.Hash();
-            if (_cache.Contains(hash))
+            // Certificate validation can run on several threads at once.
+            lock (_lock)
             {
-                return;
+                if (!_cache.Add(body.Hash()))
+                {
+                    return;
+                }
             }
 
-            _cache.Add(hash);
             _origin.Send(body);
         }
     }

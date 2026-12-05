@@ -59,7 +59,6 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     IEventMessageReceiver<GuestHoleStatusChangedMessage>
 {
     private readonly TimeSpan _reconnectInterval = TimeSpan.FromMinutes(1);
-    private readonly Random _random = new();
 
     private readonly ILogger _logger;
     private readonly ISettings _settings;
@@ -167,7 +166,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
     public async Task ConnectToGuestHoleAsync()
     {
-        IOrderedEnumerable<GuestHoleServerContract> servers = (await _guestHoleServersFileStorage.GetAsync()).OrderBy(_ => _random.Next());
+        IOrderedEnumerable<GuestHoleServerContract> servers = (await _guestHoleServersFileStorage.GetAsync()).OrderBy(_ => Random.Shared.Next());
         if (!servers.Any())
         {
             throw new GuestHoleException("No guest hole servers provided.");
