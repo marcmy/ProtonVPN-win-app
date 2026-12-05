@@ -66,8 +66,28 @@ Eight first-party reports; six more are in generated `obj/` code (above).
 | 1690719 | `src/Client/ProtonVPN.Client/UI/Main/ServerBrowser/ServerBrowserRow.cs` `UpdateMeasurement` | False positive. `CurrentLoss` only has a value when it came from `aggregate?.PacketLossPercent`, so `aggregate!` is non-null there. |
 | 1690725 | `src/OperatingSystems/WebAuthn/ProtonVPN.OperatingSystems.WebAuthn/WebAuthnApi.cs` `AuthenticatorGetAssertion` | False positive. `ToManaged()` returns null only for an invalid handle, and `ApiHelper.Validate(result)` has already thrown on any failure `HRESULT`; the Win32 API returns `S_OK` only with an assertion. |
 
+## Dead code and missing base call (reviewed 2026-12-05)
+
+All nine are harmless; no code changes. The eight dead-code reports are
+null-conditional operators that can never see null, so their null branch is
+unreachable.
+
+| CID | Location | Unreachable null branch |
+| --- | --- | --- |
+| 1690686 | `src/Client/ProtonVPN.Client/Extensions/WindowExtensions.cs` `IsControlInWindow` | `window?.Content` after `window?.AppWindow is not null` already proved `window` non-null. |
+| 1690687, 1690707 | `src/Client/Settings/ProtonVPN.Client.Settings/Migrations/GlobalSettingsMigrator.cs` `MigrateSplitTunnelingApps`, `MigrateSplitTunnelingIps` | `?.Where` on a list returned early when null. |
+| 1690692, 1690696 | `src/Client/ProtonVPN.Client/Services/Activation/MainWindowActivator.cs` `InvalidateWindowState`, `InvalidateWindowPosition` | `typeof(MainWindow)?.Name`; `typeof` is never null. |
+| 1690699 | `src/Client/ProtonVPN.Client.Core/Services/Activation/Bases/WindowActivatorBase.cs` `OnEscapeAccelerator` | `typeof(TWindow)?.Name`. |
+| 1690708 | `src/Client/Logic/Announcements/ProtonVPN.Client.Logic.Announcements.EntityMapping/ProminentBannerMapper.cs` `Map` | `leftEntity?.` after the `leftEntity is null` return (same as 1690688). |
+| 1690724 | `src/Api/ProtonVPN.Api/Handlers/LoggingHandler.cs` `GetFormattedResponse` | `response?.StatusCode` inside the `response == null` ternary's non-null arm. |
+
+1690717 (`ConnectionPageViewModelBase.OnActivated` does not call the base) is
+intentional. The only base implementation, `ActivatableViewModelBase.OnActivated`,
+calls `InvalidateAllProperties()`; this override replaces that with a targeted
+refresh (`IsActive`, then either `FetchItems()` or the active-connection,
+maintenance and restriction updates). No class in between overrides it.
+
 ## Not yet reviewed
 
-- Logically dead code (1690686, 1690687, 1690692, 1690696, 1690699, 1690707,
-  1690708, 1690724), missing base call (1690717), and the Low-impact Sigma
-  findings (hard-coded secret, insecure random, weak hash, unused value).
+- The Low-impact Sigma findings (hard-coded secret, insecure random, weak
+  hash, unused value).
