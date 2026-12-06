@@ -34,7 +34,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
         <Grid Visibility="{x:Bind UseSimplifiedVersion, Converter={StaticResource NotBooleanToVisibilityConverter}}">
 
             <Border x:Name="CurrentServerHealthPanel"
-                    MaxWidth="660"
+                    MaxWidth="420"
                     Padding="12,8"
                     HorizontalAlignment="Stretch"
                     Background="{ThemeResource BackgroundNormColorBrush}"
@@ -83,25 +83,21 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                         <!--  Fixed-size pill: the grade text and refresh spinner change without resizing the card.  -->
                         <Border x:Name="HealthGradePill"
                                 Grid.Column="2"
-                                Width="150"
+                                Width="136"
                                 Height="24"
-                                Padding="7,2"
+                                Padding="8,2"
                                 Background="{ThemeResource BackgroundWeakColorBrush}"
                                 CornerRadius="7">
-                            <Grid ColumnSpacing="4">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="10" />
-                                    <ColumnDefinition Width="*" />
-                                </Grid.ColumnDefinitions>
+                            <Grid>
                                 <ProgressRing x:Name="HealthRefreshSpinner"
-                                              Grid.Column="0"
                                               Width="10"
                                               Height="10"
+                                              HorizontalAlignment="Left"
                                               VerticalAlignment="Center"
                                               IsActive="False"
                                               Opacity="0" />
                                 <TextBlock x:Name="HealthGradeText"
-                                           Grid.Column="1"
+                                           HorizontalAlignment="Center"
                                            VerticalAlignment="Center"
                                            Foreground="{ThemeResource TextWeakColorBrush}"
                                            Style="{ThemeResource BodyStrongTextBlockStyle}"
