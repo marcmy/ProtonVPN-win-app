@@ -101,6 +101,12 @@ The fixed ones are listed under "Fixed". The rest are false positives.
 | 1690691 | `src/Client/Common/ProtonVPN.Client.Common.UI/Controls/ScramblingTextControl.xaml.cs` | A text animation; per-control instance used only on the UI thread. |
 | 1690722 | `src/ProtonVPN.Service/Firewall/PermittedRemoteAddress.cs` `Add` | The `staleAddresses = []` initializer is always overwritten before the only read. Harmless. |
 
+## Still reported in the 2026-12-07 scan
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690693 | `GuestHoleManager.IsActive` | The `_tcs` race behind this report was fixed, and CID 1690723 is gone, but Coverity still reported the getter: it read `_isActive` with `Volatile.Read` while every write holds `_disconnectSync`. A volatile read of a `bool` was safe, so this was not a live bug. The getter now takes the lock too; the lock only guards field updates, so this cannot deadlock. |
+
 ## Not yet reviewed
 
-Nothing outstanding as of the 2026-12-05 scan.
+Nothing outstanding as of the 2026-12-07 scan.

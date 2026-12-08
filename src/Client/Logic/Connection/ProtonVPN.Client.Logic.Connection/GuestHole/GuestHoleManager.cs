@@ -50,7 +50,16 @@ public class GuestHoleManager : IGuestHoleManager,
     private TaskCompletionSource<bool>? _disconnectCompletionSource;
     private ConnectionStatus _lastVpnStatus = ConnectionStatus.Disconnected;
 
-    public bool IsActive => Volatile.Read(ref _isActive);
+    public bool IsActive
+    {
+        get
+        {
+            lock (_disconnectSync)
+            {
+                return _isActive;
+            }
+        }
+    }
 
     public GuestHoleManager(
         ILogger logger,
