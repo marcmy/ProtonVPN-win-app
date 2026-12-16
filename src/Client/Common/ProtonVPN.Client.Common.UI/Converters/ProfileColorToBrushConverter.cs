@@ -19,7 +19,6 @@
 
 using System;
 using System.Collections.Generic;
-using CommunityToolkit.WinUI.Helpers;
 using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Media;
 using ProtonVPN.Client.Common.Enums;
