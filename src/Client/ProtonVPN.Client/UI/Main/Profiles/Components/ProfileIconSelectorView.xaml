@@ -89,7 +89,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                             <DataTemplate x:DataType="enums:ProfileColor">
                                 <Ellipse Width="18"
                                          Height="18"
-                                         Fill="{x:Bind Converter={StaticResource ProfileColorToBrushConverter}}" />
+                                         Fill="{x:Bind Mode=OneTime, Converter={StaticResource ProfileColorToBrushConverter}}" />
                             </DataTemplate>
                         </ListBox.ItemTemplate>
                     </ListBox>
@@ -137,7 +137,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                     <custom:ConnectionProfileIcon HorizontalAlignment="Center"
                                                                   VerticalAlignment="Center"
                                                                   IsFlagVisible="False"
-                                                                  ProfileCategory="{x:Bind}"
+                                                                  ProfileCategory="{x:Bind Mode=OneTime}"
                                                                   ProfileColor="{Binding DataContext.DataContext.SelectedColor, ElementName=proxy}" />
                                 </Grid>
                             </DataTemplate>

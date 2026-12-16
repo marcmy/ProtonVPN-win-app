@@ -67,7 +67,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 
                     <Frame x:Name="LoginNavigationFrame"
                            Grid.Row="1"
-                           IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled}" />
+                           IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled, Mode=OneTime}" />
 
                     <StackPanel Grid.Row="1"
                                 Margin="-12,0"

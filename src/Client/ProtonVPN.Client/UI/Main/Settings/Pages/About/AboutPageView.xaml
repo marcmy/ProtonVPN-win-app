@@ -184,7 +184,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                        Foreground="{ThemeResource TextWeakColorBrush}"
                                        Style="{ThemeResource CaptionTextBlockStyle}"
                                        Text="{x:Bind sys:String.Format('{0:d}', ReleaseDate), Mode=OneTime}"
-                                       Visibility="{x:Bind ReleaseDate, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                                       Visibility="{x:Bind ReleaseDate, Mode=OneTime, Converter={StaticResource NotNullToVisibilityConverter}}" />
                         </StackPanel>
 
                         <ItemsControl Margin="4,0,0,0"
@@ -193,7 +193,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                 <DataTemplate x:DataType="sys:String">
                                     <TextBlock Style="{ThemeResource CaptionTextBlockStyle}">
                                         <Run Text="• " />
-                                        <Run Text="{x:Bind}" />
+                                        <Run Text="{x:Bind Mode=OneTime}" />
                                     </TextBlock>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>

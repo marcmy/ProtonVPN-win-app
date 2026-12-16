@@ -97,7 +97,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 
                     <Frame x:Name="MainNavigationFrame"
                            Grid.Column="1"
-                           IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled}" />
+                           IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled, Mode=OneTime}" />
                 </Grid>
 
             </SplitView>

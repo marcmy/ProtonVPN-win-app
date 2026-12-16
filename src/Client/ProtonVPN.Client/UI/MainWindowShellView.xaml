@@ -27,6 +27,6 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
              mc:Ignorable="d">
 
     <Frame x:Name="MainWindowNavigationFrame"
-            IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled}" />
+            IsNavigationStackEnabled="{x:Bind Navigator.IsNavigationStackEnabled, Mode=OneTime}" />
 
 </UserControl>
