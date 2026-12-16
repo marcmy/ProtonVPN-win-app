@@ -38,7 +38,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                          Visibility="{x:Bind ViewModel.IsAvailable, Converter={StaticResource BooleanToVisibilityConverter}}">
         <custom:WidgetButton.Resources>
             <TeachingTip x:Name="ExcludedLocationsTeachingTip"
-                         Target="{x:Bind SettingsButton}"
+                         Target="{x:Bind SettingsButton, Mode=OneTime}"
                          Title="{x:Bind ViewModel.Localizer.Get('ExcludedLocations_TeachingTip_Title')}"
                          Subtitle="{x:Bind ViewModel.Localizer.Get('ExcludedLocations_TeachingTip_Subtitle')}"
                          IsOpen="{x:Bind ViewModel.IsExcludedLocationsTeachingTipOpen, Mode=TwoWay}"

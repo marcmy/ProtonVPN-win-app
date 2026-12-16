@@ -190,10 +190,10 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                         <DataTemplate x:DataType="browser:ServerBrowserGroup">
                                             <Border Padding="12,8,4,8"
                                                     Background="{ThemeResource BackgroundNormColorBrush}"
-                                                    Visibility="{x:Bind HasTitle, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                                    Visibility="{x:Bind HasTitle, Mode=OneTime, Converter={StaticResource BooleanToVisibilityConverter}}">
                                                 <TextBlock AutomationProperties.HeadingLevel="Level2"
                                                            Style="{ThemeResource BodyStrongTextBlockStyle}"
-                                                           Text="{x:Bind Title}"
+                                                           Text="{x:Bind Title, Mode=OneTime}"
                                                            TextWrapping="Wrap" />
                                             </Border>
                                         </DataTemplate>

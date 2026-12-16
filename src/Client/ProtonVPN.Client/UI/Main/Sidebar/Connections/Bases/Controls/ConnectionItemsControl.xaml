@@ -58,7 +58,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                   HorizontalAlignment="Stretch"
                   ColumnSpacing="12" 
                       IsTabStop="False"
-                  Visibility="{x:Bind IsHeaderVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+                  Visibility="{x:Bind IsHeaderVisible, Mode=OneTime, Converter={StaticResource BooleanToVisibilityConverter}}">
 
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
@@ -78,7 +78,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                     Margin="0,0,8,0"
                                     IsTabStop="False"
                                     VerticalAlignment="Center"
-                                    Content="{x:Bind Icon}"
+                                    Content="{x:Bind Icon, Mode=OneTime}"
                                     Foreground="{ThemeResource TextWeakColorBrush}"
                                     Visibility="{Binding Content, RelativeSource={RelativeSource Mode=Self}, Converter={StaticResource NotNullToVisibilityConverter}}" />
 
@@ -88,7 +88,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                IsTabStop="False"
                                Foreground="{ThemeResource TextWeakColorBrush}"
                                Style="{StaticResource BodyTextBlockStyle}"
-                               Text="{x:Bind Header}"
+                               Text="{x:Bind Header, Mode=OneTime}"
                                TextTrimming="CharacterEllipsis"
                                TextWrapping="NoWrap" />
 
@@ -98,7 +98,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                                         IsTabStop="True"
                                         TabIndex="0"
                                         Command="{x:Bind ShowInfoOverlayCommand, Mode=OneTime}"
-                                        Visibility="{x:Bind IsInfoButtonVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        Visibility="{x:Bind IsInfoButtonVisible, Mode=OneTime, Converter={StaticResource BooleanToVisibilityConverter}}">
                         <custom:GhostButton.RightIcon>
                             <pathicons:InfoCircleFilled Size="Pixels16" />
                         </custom:GhostButton.RightIcon>
@@ -109,10 +109,10 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                 <custom:GhostButton Grid.Column="1"
                                     AutomationProperties.AutomationId="ServerLoadInfoButton"
                                     Command="{x:Bind ShowServerLoadInfoOverlayCommand, Mode=OneTime}"
-                                    Content="{x:Bind Localizer.Get('Countries_ServerLoad')}"
+                                    Content="{x:Bind Localizer.Get('Countries_ServerLoad'), Mode=OneTime}"
                                     IsTabStop="True"
                                     TabIndex="1"
-                                    Visibility="{x:Bind IsServerLoadInfoButtonVisible, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                    Visibility="{x:Bind IsServerLoadInfoButtonVisible, Mode=OneTime, Converter={StaticResource BooleanToVisibilityConverter}}">
                     <custom:GhostButton.RightIcon>
                         <pathicons:InfoCircle Size="Pixels16" />
                     </custom:GhostButton.RightIcon>

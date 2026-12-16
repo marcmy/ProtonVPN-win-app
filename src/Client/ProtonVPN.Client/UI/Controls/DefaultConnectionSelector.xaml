@@ -72,7 +72,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 
                 <TextBlock Grid.Column="1"
                            Style="{StaticResource DefaultConnectionComboItemTextBlockStyle}"
-                           Text="{x:Bind Header}" />
+                           Text="{x:Bind Header, Mode=OneTime}" />
             </Grid>
         </DataTemplate>
 
@@ -91,7 +91,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 
                 <TextBlock Grid.Column="1"
                            Style="{StaticResource DefaultConnectionComboItemTextBlockStyle}"
-                           Text="{x:Bind Header}" />
+                           Text="{x:Bind Header, Mode=OneTime}" />
             </Grid>
         </DataTemplate>
 
@@ -110,7 +110,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
 
                 <TextBlock Grid.Column="1"
                            Style="{StaticResource DefaultConnectionComboItemTextBlockStyle}"
-                           Text="{x:Bind Header}" />
+                           Text="{x:Bind Header, Mode=OneTime}" />
             </Grid>
         </DataTemplate>
 
@@ -124,44 +124,44 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                 <Grid Grid.Column="0" Width="{StaticResource MainFlagWidth}">
                     <custom:ConnectionProfileIcon Width="{StaticResource MainFlagWidth}"
                                                   Height="{StaticResource MainFlagAltHeight}"
-                                                  CountryCode="{x:Bind ExitCountryCode}"
-                                                  FlagType="{x:Bind FlagType}"
+                                                  CountryCode="{x:Bind ExitCountryCode, Mode=OneTime}"
+                                                  FlagType="{x:Bind FlagType, Mode=OneTime}"
                                                   IsFlagVisible="True"
-                                                  ProfileCategory="{x:Bind Profile.Icon.Category}"
-                                                  ProfileColor="{x:Bind Profile.Icon.Color}"
-                                                  Visibility="{x:Bind Profile, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                                                  ProfileCategory="{x:Bind Profile.Icon.Category, Mode=OneTime}"
+                                                  ProfileColor="{x:Bind Profile.Icon.Color, Mode=OneTime}"
+                                                  Visibility="{x:Bind Profile, Mode=OneTime, Converter={StaticResource NotNullToVisibilityConverter}}" />
                     <custom:ComplexCountryFlag Width="{StaticResource MainFlagWidth}"
                                                Height="{StaticResource MainFlagAltHeight}"
                                                VerticalAlignment="Center"
-                                               EntryCountryCode="{x:Bind EntryCountryCode}"
-                                               ExitCountryCode="{x:Bind ExitCountryCode}"
-                                               IsSecureCore="{x:Bind IsSecureCore}"
-                                               MainFlagType="{x:Bind FlagType}"
-                                               Visibility="{x:Bind Profile, Converter={StaticResource NullToVisibilityConverter}}" />
+                                               EntryCountryCode="{x:Bind EntryCountryCode, Mode=OneTime}"
+                                               ExitCountryCode="{x:Bind ExitCountryCode, Mode=OneTime}"
+                                               IsSecureCore="{x:Bind IsSecureCore, Mode=OneTime}"
+                                               MainFlagType="{x:Bind FlagType, Mode=OneTime}"
+                                               Visibility="{x:Bind Profile, Mode=OneTime, Converter={StaticResource NullToVisibilityConverter}}" />
                 </Grid>
 
                 <StackPanel Grid.Column="1" Spacing="6" Orientation="Horizontal" VerticalAlignment="Center">
 
                     <TextBlock MaxWidth="{StaticResource RecentConnectionHeaderMaxWidth}"
                                Style="{StaticResource DefaultConnectionComboItemTextBlockStyle}"
-                               Text="{x:Bind Header}" />
+                               Text="{x:Bind Header, Mode=OneTime}" />
 
                     <TextBlock Style="{StaticResource DefaultConnectionComboItemTextBlockStyle}"
                                Foreground="{ThemeResource TextWeakColorBrush}"
-                               Text="{x:Bind SubHeader}"
-                               Visibility="{x:Bind SubHeader, Converter={StaticResource NotNullToVisibilityConverter}}" />
+                               Text="{x:Bind SubHeader, Mode=OneTime}"
+                               Visibility="{x:Bind SubHeader, Mode=OneTime, Converter={StaticResource NotNullToVisibilityConverter}}" />
 
                     <custom:TagControl Style="{StaticResource FeatureTagControlStyle}"
-                                       Text="{x:Bind Localizer.Get('Server_Feature_P2P')}"
-                                       Visibility="{x:Bind IsP2P}">
+                                       Text="{x:Bind Localizer.Get('Server_Feature_P2P'), Mode=OneTime}"
+                                       Visibility="{x:Bind IsP2P, Mode=OneTime}">
                         <custom:TagControl.Icon>
                             <pathicons:ArrowRightArrowLeft Size="Pixels16" />
                         </custom:TagControl.Icon>
                     </custom:TagControl>
 
                     <custom:TagControl Style="{StaticResource FeatureTagControlStyle}"
-                                       Text="{x:Bind Localizer.Get('Server_Feature_Tor')}"
-                                       Visibility="{x:Bind IsTor}">
+                                       Text="{x:Bind Localizer.Get('Server_Feature_Tor'), Mode=OneTime}"
+                                       Visibility="{x:Bind IsTor, Mode=OneTime}">
                         <custom:TagControl.Icon>
                             <pathicons:BrandTor Size="Pixels16" />
                         </custom:TagControl.Icon>

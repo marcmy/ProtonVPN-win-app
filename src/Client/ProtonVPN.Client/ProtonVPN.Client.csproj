@@ -3,7 +3,7 @@
     <!-- Toolkit 8.4 partial-property generation requires the explicit preview language mode. -->
     <LangVersion>preview</LangVersion>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>$(NetVersion)-windows10.0.22621.0</TargetFramework>
+    <TargetFramework>$(NetVersion)-windows10.0.26100.0</TargetFramework>
     <PreserveCompilationContext>true</PreserveCompilationContext>
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>ProtonVPN.Client</RootNamespace>
@@ -169,12 +169,15 @@
     <PackageReference Include="CommunityToolkit.WinUI.Controls.SettingsControls" />
     <PackageReference Include="CommunityToolkit.WinUI.Controls.Sizers" />
     <PackageReference Include="CommunityToolkit.WinUI.Converters" />
+    <PackageReference Include="CommunityToolkit.WinUI.Extensions" />
     <PackageReference Include="CommunityToolkit.WinUI.Triggers" />
     <PackageReference Include="H.NotifyIcon.WinUI" />
     <PackageReference Include="MarkdownTextBlock" />
     <PackageReference Include="Microsoft.WindowsAppSDK" />
     <PackageReference Include="Microsoft.Xaml.Behaviors.WinUI.Managed" />
     <PackageReference Include="Newtonsoft.Json" />
+    <PackageReference Include="System.Collections.Immutable" />
+    <PackageReference Include="System.Reflection.Metadata" />
     <PackageReference Include="System.ServiceModel.Primitives" />
     <PackageReference Include="WinUIEx" />
   </ItemGroup>

@@ -37,7 +37,7 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses />.-->
                     Background="{ThemeResource InteractionDefaultColorBrush}"
                     CornerRadius="4">
                 <TextBlock Style="{StaticResource BodyTextBlockStyle}"
-                           Text="{x:Bind}"
+                           Text="{x:Bind Mode=OneTime}"
                            TextTrimming="CharacterEllipsis"
                            TextWrapping="NoWrap" />
             </Border>
@@ -48,9 +48,9 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses />.-->
             <Border Padding="8,2"
                     Background="{ThemeResource InteractionDefaultColorBrush}"
                     CornerRadius="4">
-                <TextBlock Opacity="{x:Bind IsIpV6, Converter={StaticResource BooleanToReducedOpacityConverter}}"
+                <TextBlock Opacity="{x:Bind IsIpV6, Mode=OneTime, Converter={StaticResource BooleanToReducedOpacityConverter}}"
                            Style="{StaticResource BodyTextBlockStyle}"
-                           Text="{x:Bind}"
+                           Text="{x:Bind Mode=OneTime}"
                            TextTrimming="CharacterEllipsis"
                            TextWrapping="NoWrap" />
             </Border>

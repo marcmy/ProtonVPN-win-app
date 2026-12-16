@@ -33,6 +33,9 @@ updates:
       - dependency-name: "Microsoft.WindowsAppSDK"
         update-types: ["version-update:semver-major"]
     groups:
+      winui-toolkit:
+        patterns:
+          - "CommunityToolkit.WinUI.*"
       # Vanara packages share Vanara.Core and must move to the same version together.
       vanara:
         patterns:
