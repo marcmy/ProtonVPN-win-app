@@ -40,3 +40,17 @@ updates:
       vanara:
         patterns:
           - "Vanara.*"
+
+  - package-ecosystem: "dotnet-sdk"
+    directory: "/"
+    schedule:
+      interval: "daily"
+      time: "12:00"
+      timezone: "America/New_York"
+    open-pull-requests-limit: 100
+    cooldown:
+      default-days: 7
+    # Keep the SDK on .NET 10 until a coordinated framework migration.
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
