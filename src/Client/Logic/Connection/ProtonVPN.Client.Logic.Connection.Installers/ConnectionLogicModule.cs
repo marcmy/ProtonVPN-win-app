@@ -37,6 +37,7 @@ public class ConnectionLogicModule : Module
     protected override void Load(ContainerBuilder builder)
     {
         builder.RegisterType<ConnectionManager>().AsImplementedInterfaces().SingleInstance();
+        builder.RegisterType<MaintenanceReconnectStorage>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<PortForwardingManager>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<GuestHoleServersFileStorage>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<GuestHoleManager>().AsImplementedInterfaces().SingleInstance();

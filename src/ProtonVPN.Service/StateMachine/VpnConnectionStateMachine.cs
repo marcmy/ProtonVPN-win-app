@@ -71,6 +71,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     private VpnCredentials? _credentials;
     private VpnEndpoint? _selectedEndpoint;
     private VpnError _lastError = VpnError.None;
+    private DisconnectionIntent _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
     private LocalAgentState? _localAgentState;
     private ConnectionCertificate? _lastConnectionCertificate;
     private int _machineStateSnapshot = (int)State.Disconnected;
@@ -168,27 +169,55 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         PostMessage(new ReconnectRequestMessage());
     }
 
-    public void Disconnect(VpnError error = VpnError.None)
+    public void Disconnect(VpnError error = VpnError.None, DisconnectionIntent intent = DisconnectionIntent.Unexpected)
     {
         CancelSession();
-        PostMessage(new DisconnectRequestMessage(error));
+        PostMessage(new DisconnectRequestMessage(error, intent));
     }
 
     // This method should only be used by the service shutdown logic
     // to synchronously wait for the tunnel to disconnect before allowing the process to exit.
     // It will not modify state in the state machine, therefore SubscribeToStateChanged callbacks will not be triggered.
-    public async Task DisconnectAsync()
+    public async Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected)
     {
+        VpnState currentState = await MapStateAsync(MachineState);
+        _vpnStateSideEffects.PrepareForShutdown(currentState, intent);
+
         _messagesCts.Cancel();
 
         CancelSession();
+        _lastDisconnectionIntent = intent;
 
+        _localAgent.CloseTlsChannel();
         await _tunnelOrchestrator.DisconnectAsync();
 
         State machineState = State.Disconnected;
         VpnState vpnState = await MapStateAsync(machineState);
 
         await _vpnStateSideEffects.ApplyAsync(vpnState, machineState);
+    }
+
+    public async Task<MaintenanceShutdownResult> PrepareMaintenanceShutdownAsync(
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        if (_messagesCts.IsCancellationRequested)
+        {
+            VpnState currentState = await MapStateAsync(MachineState);
+            bool verified = _vpnStateSideEffects.VerifyPersistentProtectionActive();
+            return new MaintenanceShutdownResult(
+                WasConnectionActive: MachineState != State.Disconnected,
+                WasKillSwitchArmed: _vpnStateSideEffects.IsKillSwitchArmed,
+                KillSwitchMode: _vpnStateSideEffects.KillSwitchMode,
+                IsPersistentProtectionVerified: verified,
+                LastVpnProtocol: currentState.VpnProtocol,
+                LastEndpointIp: currentState.RemoteIp ?? string.Empty,
+                LastLabel: currentState.Label);
+        }
+
+        TaskCompletionSource<MaintenanceShutdownResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        PostMessage(new MaintenanceShutdownMessage(reason, tcs));
+        return await tcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public void ReportDisconnected(VpnError error)
@@ -350,6 +379,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         {
             _logger.Error<VpnStateMachineLog>("Can't connect to local agent channel due to a missing VPN config.");
             _lastError = VpnError.Unknown;
+            _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
 
             Fire(Trigger.DisconnectRequested, ct);
             return;
@@ -374,6 +404,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
             _logger.Error<VpnStateMachineLog>($"Can't connect to local agent channel due to missing data: {missingFields}.");
 
             _lastError = VpnError.Unknown;
+            _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
             Fire(Trigger.DisconnectRequested, ct);
 
             return;
@@ -398,6 +429,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         else
         {
             _lastError = _localAgent.LastError;
+            _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
             Fire(Trigger.DisconnectRequested, ct);
         }
     }
@@ -418,6 +450,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
                 _logger.Info<VpnStateMachineLog>("Connected state not reached within 10 seconds after local agent channel setup.");
 
                 _lastError = VpnError.ServerUnreachable;
+                _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
                 Fire(Trigger.DisconnectRequested, ct);
             }
         }
@@ -632,6 +665,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         {
             _logger.Error<VpnStateMachineLog>("VPN state machine: endpoint selection failed because config is null.");
             _lastError = VpnError.Unknown;
+            _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
             Fire(Trigger.DisconnectRequested, ct);
             return;
         }
@@ -757,10 +791,16 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
                             CreateDecoratedState(VpnStatus.AssigningIp, state.Error, state.ConnectionCertificate),
                             MachineState);
                     }
+                    else if (state.Status == VpnStatus.Disconnected && MachineState != State.Disconnected)
+                    {
+                        _logger.Warn<VpnStateMachineLog>(
+                            "Tunnel reported Disconnected with VpnError.None while connection was active; treating as unexpected disconnect.");
+                        Disconnect(VpnError.Unknown, DisconnectionIntent.Unexpected);
+                    }
                 }
                 else
                 {
-                    Disconnect(state.Error);
+                    Disconnect(state.Error, DisconnectionIntent.Unexpected);
                 }
             }
         }
@@ -773,7 +813,11 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         }
     }
 
-    private VpnState CreateDecoratedState(VpnStatus status, VpnError error, ConnectionCertificate? connectionCertificate = null)
+    private VpnState CreateDecoratedState(
+        VpnStatus status,
+        VpnError error,
+        ConnectionCertificate? connectionCertificate = null,
+        DisconnectionIntent disconnectionIntent = DisconnectionIntent.Unexpected)
     {
         VpnHost? server = _selectedEndpoint?.Server ?? (_servers.Count > 0 ? _servers[0] : null);
         VpnProtocol vpnProtocol = _vpnConfig?.VpnProtocol ?? VpnProtocol.Smart;
@@ -796,7 +840,8 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
                 ? _vpnConfig.OpenVpnAdapter
                 : null,
             label: server?.Label ?? string.Empty,
-            connectionCertificate: connectionCertificate);
+            connectionCertificate: connectionCertificate,
+            disconnectionIntent: disconnectionIntent);
     }
 
     public void SubscribeToStateChanged(Func<VpnState, Task> action)
@@ -835,7 +880,11 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         {
         }
 
-        return CreateDecoratedState(MapStatus(state), _lastError, connectionCertificate);
+        DisconnectionIntent disconnectionIntent = state == State.Disconnected
+            ? _lastDisconnectionIntent
+            : DisconnectionIntent.Unexpected;
+
+        return CreateDecoratedState(MapStatus(state), _lastError, connectionCertificate, disconnectionIntent);
     }
 
     private VpnStatus MapStatus(State state)

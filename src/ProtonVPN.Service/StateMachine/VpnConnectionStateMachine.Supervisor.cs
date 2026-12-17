@@ -118,6 +118,9 @@ internal sealed partial class VpnConnectionStateMachine
             case DisconnectRequestMessage disconnectRequestMessage:
                 await ProcessDisconnectRequestAsync(disconnectRequestMessage).ConfigureAwait(false);
                 break;
+            case MaintenanceShutdownMessage maintenanceShutdownMessage:
+                await ProcessMaintenanceShutdownRequestAsync(maintenanceShutdownMessage).ConfigureAwait(false);
+                break;
             case ReconnectRequestMessage:
                 await ProcessReconnectRequestAsync().ConfigureAwait(false);
                 break;
@@ -157,6 +160,7 @@ internal sealed partial class VpnConnectionStateMachine
 
         _selectedEndpoint = null;
         _lastError = VpnError.None;
+        _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
         _localAgentState = null;
 
         _candidates.Set(_servers);
@@ -167,10 +171,55 @@ internal sealed partial class VpnConnectionStateMachine
 
     private async Task ProcessDisconnectRequestAsync(DisconnectRequestMessage message)
     {
+        if (message.Intent != DisconnectionIntent.UserRequested)
+        {
+            VpnState currentState = await MapStateAsync(MachineState).ConfigureAwait(false);
+            _vpnStateSideEffects.PrepareForShutdown(currentState, message.Intent);
+        }
+
         _lastError = message.Error;
+        _lastDisconnectionIntent = message.Intent;
         _ = StartDisconnectingTunnelAsync();
 
         await ProcessTriggerAsync(new TriggerMessage(Trigger.DisconnectRequested, CancellationToken.None)).ConfigureAwait(false);
+    }
+
+    private async Task ProcessMaintenanceShutdownRequestAsync(MaintenanceShutdownMessage message)
+    {
+        try
+        {
+            bool wasConnectionActive = MachineState != State.Disconnected;
+            VpnState currentState = await MapStateAsync(MachineState).ConfigureAwait(false);
+            bool wasKillSwitchArmed = _vpnStateSideEffects.IsKillSwitchArmed || wasConnectionActive;
+
+            _logger.Info<VpnStateMachineLog>(
+                $"Preparing maintenance shutdown (Reason: '{message.Reason}', Active: {wasConnectionActive}, KillSwitchMode: {_vpnStateSideEffects.KillSwitchMode}).");
+
+            _vpnStateSideEffects.PrepareForShutdown(currentState, DisconnectionIntent.Maintenance);
+
+            CancelSession();
+            _localAgent.CloseTlsChannel();
+            _lastError = VpnError.None;
+            _lastDisconnectionIntent = DisconnectionIntent.Maintenance;
+
+            await StartDisconnectingTunnelAsync().ConfigureAwait(false);
+            await ProcessTriggerAsync(new TriggerMessage(Trigger.DisconnectRequested, CancellationToken.None)).ConfigureAwait(false);
+
+            bool verified = _vpnStateSideEffects.VerifyPersistentProtectionActive();
+            message.CompletionSource.TrySetResult(new MaintenanceShutdownResult(
+                WasConnectionActive: wasConnectionActive,
+                WasKillSwitchArmed: wasKillSwitchArmed,
+                KillSwitchMode: _vpnStateSideEffects.KillSwitchMode,
+                IsPersistentProtectionVerified: verified,
+                LastVpnProtocol: currentState.VpnProtocol,
+                LastEndpointIp: currentState.RemoteIp ?? string.Empty,
+                LastLabel: currentState.Label));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error<VpnStateMachineLog>("Maintenance shutdown preparation failed.", ex);
+            message.CompletionSource.TrySetException(ex);
+        }
     }
 
     private async Task ProcessReconnectRequestAsync()
@@ -187,6 +236,7 @@ internal sealed partial class VpnConnectionStateMachine
     private async Task ProcessReportDisconnectedMessageAsync(ReportDisconnectedMessage message)
     {
         _lastError = message.Error;
+        _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
         await ProcessTriggerAsync(new TriggerMessage(Trigger.DisconnectedReported, CancellationToken.None)).ConfigureAwait(false);
     }
 
@@ -244,6 +294,7 @@ internal sealed partial class VpnConnectionStateMachine
                 break;
             case LocalAgentState.ServerCertificateError:
                 _lastError = VpnError.TlsCertificateError;
+                _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
                 Fire(Trigger.DisconnectRequested, message.SessionToken);
                 break;
             case LocalAgentState.ClientCertificateExpiredError:
@@ -252,6 +303,7 @@ internal sealed partial class VpnConnectionStateMachine
                 break;
             case LocalAgentState.ServerUnreachable when MachineState is State.Connected:
                 _lastError = VpnError.ServerUnreachable;
+                _lastDisconnectionIntent = DisconnectionIntent.Unexpected;
                 Fire(Trigger.DisconnectRequested, message.SessionToken);
                 break;
         }

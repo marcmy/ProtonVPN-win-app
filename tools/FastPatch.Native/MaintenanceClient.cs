@@ -1,0 +1,287 @@
+using System.IO.Pipes;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace ProtonVPN.FastPatch.Native;
+
+internal sealed record MaintenanceHandshakeResult(
+    bool PipeAvailable,
+    bool Accepted,
+    bool WasConnectionActive,
+    bool WasKillSwitchArmed,
+    string KillSwitchMode,
+    bool IsPersistentProtectionVerified,
+    string? Error);
+
+internal sealed record MaintenancePreparationResult(
+    bool ShouldAbort,
+    string? AbortReason,
+    bool UsedClientPipe,
+    bool UsedServiceControl,
+    bool IsLegacyInstallation,
+    bool TunnelWasTornDownForMaintenance,
+    bool IsPersistentProtectionVerified,
+    string StatusSummary);
+
+internal interface IMaintenanceTransport
+{
+    int[] GetRunningClientSessionIds(string versionRoot);
+    MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason);
+    bool WaitForClientExit(string versionRoot, TimeSpan timeout);
+    ServiceControlOutcome SendServiceMaintenanceControl();
+    void WaitAfterServiceControl(TimeSpan delay);
+}
+
+internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaintenanceTransport
+{
+    private const int PipeConnectTimeoutMs = 5000;
+    private const int PipeReadTimeoutMs = 15000;
+
+    public int[] GetRunningClientSessionIds(string versionRoot) =>
+        VpnProcesses.GetRunningClientSessionIds(versionRoot);
+
+    public bool WaitForClientExit(string versionRoot, TimeSpan timeout) =>
+        VpnProcesses.WaitForClientExit(versionRoot, timeout);
+
+    public ServiceControlOutcome SendServiceMaintenanceControl() =>
+        services.SendMaintenanceShutdownControl();
+
+    public void WaitAfterServiceControl(TimeSpan delay) =>
+        Thread.Sleep(delay);
+
+    public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason)
+    {
+        string pipeName = $"ProtonVPN-Maintenance-v1-Session-{sessionId}";
+        try
+        {
+            // TokenImpersonationLevel.Identification prevents the unelevated client from impersonating this elevated worker.
+            using var client = new NamedPipeClientStream(
+                ".",
+                pipeName,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification);
+
+            client.Connect(PipeConnectTimeoutMs);
+
+            var payload = new JsonObject
+            {
+                ["command"] = "prepare-maintenance-shutdown",
+                ["reason"] = reason,
+            };
+
+            using var writer = new StreamWriter(client, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+            using var reader = new StreamReader(client, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, 1024, leaveOpen: true);
+            using var cts = new CancellationTokenSource(PipeReadTimeoutMs);
+
+            writer.WriteLineAsync(payload.ToJsonString()).WaitAsync(cts.Token).GetAwaiter().GetResult();
+            string? line = reader.ReadLineAsync(cts.Token).AsTask().GetAwaiter().GetResult();
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return new MaintenanceHandshakeResult(
+                    PipeAvailable: true,
+                    Accepted: false,
+                    WasConnectionActive: false,
+                    WasKillSwitchArmed: false,
+                    KillSwitchMode: string.Empty,
+                    IsPersistentProtectionVerified: false,
+                    Error: "Client closed maintenance pipe without replying.");
+            }
+
+            JsonObject? response = JsonNode.Parse(line)?.AsObject();
+            if (response is null)
+            {
+                return new MaintenanceHandshakeResult(
+                    PipeAvailable: true,
+                    Accepted: false,
+                    WasConnectionActive: false,
+                    WasKillSwitchArmed: false,
+                    KillSwitchMode: string.Empty,
+                    IsPersistentProtectionVerified: false,
+                    Error: "Client returned invalid JSON on maintenance pipe.");
+            }
+
+            return new MaintenanceHandshakeResult(
+                PipeAvailable: true,
+                Accepted: response["accepted"]?.GetValue<bool>() == true,
+                WasConnectionActive: response["wasConnectionActive"]?.GetValue<bool>() == true,
+                WasKillSwitchArmed: response["wasKillSwitchArmed"]?.GetValue<bool>() == true,
+                KillSwitchMode: response["killSwitchMode"]?.GetValue<string>() ?? string.Empty,
+                IsPersistentProtectionVerified: response["isPersistentProtectionVerified"]?.GetValue<bool>() == true,
+                Error: response["error"]?.GetValue<string>());
+        }
+        catch (TimeoutException)
+        {
+            return new MaintenanceHandshakeResult(
+                PipeAvailable: false,
+                Accepted: false,
+                WasConnectionActive: false,
+                WasKillSwitchArmed: false,
+                KillSwitchMode: string.Empty,
+                IsPersistentProtectionVerified: false,
+                Error: $"Maintenance pipe '{pipeName}' was not found (legacy client or pipe unavailable).");
+        }
+        catch (FileNotFoundException)
+        {
+            return new MaintenanceHandshakeResult(
+                PipeAvailable: false,
+                Accepted: false,
+                WasConnectionActive: false,
+                WasKillSwitchArmed: false,
+                KillSwitchMode: string.Empty,
+                IsPersistentProtectionVerified: false,
+                Error: $"Maintenance pipe '{pipeName}' does not exist.");
+        }
+        catch (Exception ex)
+        {
+            return new MaintenanceHandshakeResult(
+                PipeAvailable: true,
+                Accepted: false,
+                WasConnectionActive: false,
+                WasKillSwitchArmed: false,
+                KillSwitchMode: string.Empty,
+                IsPersistentProtectionVerified: false,
+                Error: ex.Message);
+        }
+    }
+}
+
+internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IWfpVerifier wfpVerifier)
+{
+    public MaintenancePreparationResult PrepareBeforeStop(string versionRoot, IReadOnlyList<string> runningServices)
+    {
+        int[] sessions = transport.GetRunningClientSessionIds(versionRoot);
+        bool mainServiceRunning = runningServices.Any(s => s.Equals(VpnServices.Main, StringComparison.OrdinalIgnoreCase));
+
+        if (sessions.Length > 0)
+        {
+            MaintenanceHandshakeResult? matched = null;
+            foreach (int sessionId in sessions)
+            {
+                MaintenanceHandshakeResult attempt = transport.TryRequestClientMaintenanceShutdown(sessionId, "fastpatch");
+                if (attempt.PipeAvailable)
+                {
+                    matched = attempt;
+                    break;
+                }
+            }
+
+            if (matched is not null)
+            {
+                if (!matched.Accepted)
+                {
+                    return new MaintenancePreparationResult(
+                        ShouldAbort: true,
+                        AbortReason: $"Client rejected maintenance shutdown preparation: {matched.Error ?? "unknown error"}",
+                        UsedClientPipe: true,
+                        UsedServiceControl: false,
+                        IsLegacyInstallation: false,
+                        TunnelWasTornDownForMaintenance: false,
+                        IsPersistentProtectionVerified: false,
+                        StatusSummary: "Maintenance shutdown rejected by client.");
+                }
+
+                _ = transport.WaitForClientExit(versionRoot, TimeSpan.FromSeconds(10));
+                WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
+                bool protectionRequired = IsProtectionRequired(matched);
+
+                if (protectionRequired && (!matched.IsPersistentProtectionVerified || !wfp.IsVerified))
+                {
+                    return new MaintenancePreparationResult(
+                        ShouldAbort: true,
+                        AbortReason: $"Aborting patch: Kill Switch mode '{matched.KillSwitchMode}' required verified persistent WFP protection, " +
+                                     $"but verification failed (ServiceReported={matched.IsPersistentProtectionVerified}, LiveWfpVerified={wfp.IsVerified}, Detail={wfp.FailureReason ?? "none"}).",
+                        UsedClientPipe: true,
+                        UsedServiceControl: false,
+                        IsLegacyInstallation: false,
+                        TunnelWasTornDownForMaintenance: matched.WasConnectionActive,
+                        IsPersistentProtectionVerified: false,
+                        StatusSummary: "Required persistent Kill Switch protection could not be verified.");
+                }
+
+                bool verified = matched.IsPersistentProtectionVerified && wfp.IsVerified;
+                string summary = verified
+                    ? $"Maintenance shutdown complete. Verified live persistent WFP block filters (IPv4 + IPv6, Mode={matched.KillSwitchMode}, ActiveConnection={matched.WasConnectionActive})."
+                    : $"Maintenance shutdown complete. No active kill switch protection was required (Mode={matched.KillSwitchMode}, ActiveConnection={matched.WasConnectionActive}, Armed={matched.WasKillSwitchArmed}).";
+
+                return new MaintenancePreparationResult(
+                    ShouldAbort: false,
+                    AbortReason: null,
+                    UsedClientPipe: true,
+                    UsedServiceControl: false,
+                    IsLegacyInstallation: false,
+                    TunnelWasTornDownForMaintenance: matched.WasConnectionActive,
+                    IsPersistentProtectionVerified: verified,
+                    StatusSummary: summary);
+            }
+        }
+
+        // Client was either not running or is a legacy client without the maintenance pipe.
+        if (mainServiceRunning)
+        {
+            ServiceControlOutcome controlOutcome = transport.SendServiceMaintenanceControl();
+            if (controlOutcome == ServiceControlOutcome.Succeeded)
+            {
+                transport.WaitAfterServiceControl(TimeSpan.FromMilliseconds(500));
+                WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
+                string summary = wfp.IsVerified
+                    ? "Service maintenance shutdown command succeeded. Verified live persistent WFP block filters (IPv4 + IPv6)."
+                    : "Service maintenance shutdown command succeeded. No persistent Kill Switch block filters are active (Kill Switch disarmed or Off).";
+
+                return new MaintenancePreparationResult(
+                    ShouldAbort: false,
+                    AbortReason: null,
+                    UsedClientPipe: false,
+                    UsedServiceControl: true,
+                    IsLegacyInstallation: false,
+                    TunnelWasTornDownForMaintenance: true,
+                    IsPersistentProtectionVerified: wfp.IsVerified,
+                    StatusSummary: summary);
+            }
+
+            if (controlOutcome == ServiceControlOutcome.UnsupportedByLegacyService)
+            {
+                WfpVerificationResult legacyWfp = wfpVerifier.VerifyProtonPersistentBlock();
+                string summary = legacyWfp.IsVerified
+                    ? "Legacy Proton VPN installation detected (maintenance shutdown unsupported); verified existing live persistent WFP block filters."
+                    : "WARNING: Legacy Proton VPN installation detected without maintenance-shutdown support, and no persistent WFP block filters were verified. " +
+                      "Protection is NOT guaranteed during this first upgrade; persistent maintenance protection will be active on subsequent updates.";
+
+                return new MaintenancePreparationResult(
+                    ShouldAbort: false,
+                    AbortReason: null,
+                    UsedClientPipe: false,
+                    UsedServiceControl: false,
+                    IsLegacyInstallation: true,
+                    TunnelWasTornDownForMaintenance: false,
+                    IsPersistentProtectionVerified: legacyWfp.IsVerified,
+                    StatusSummary: summary);
+            }
+        }
+
+        WfpVerificationResult fallbackWfp = wfpVerifier.VerifyProtonPersistentBlock();
+        return new MaintenancePreparationResult(
+            ShouldAbort: false,
+            AbortReason: null,
+            UsedClientPipe: false,
+            UsedServiceControl: false,
+            IsLegacyInstallation: sessions.Length > 0,
+            TunnelWasTornDownForMaintenance: false,
+            IsPersistentProtectionVerified: fallbackWfp.IsVerified,
+            StatusSummary: fallbackWfp.IsVerified
+                ? "Verified existing live persistent WFP block filters before patching."
+                : "No persistent Kill Switch WFP block filters verified before patching.");
+    }
+
+    private static bool IsProtectionRequired(MaintenanceHandshakeResult handshake)
+    {
+        if (handshake.KillSwitchMode.Equals("Hard", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return handshake.KillSwitchMode.Equals("Soft", StringComparison.OrdinalIgnoreCase) &&
+               (handshake.WasConnectionActive || handshake.WasKillSwitchArmed);
+    }
+}

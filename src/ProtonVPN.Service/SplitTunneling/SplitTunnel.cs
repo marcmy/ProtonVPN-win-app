@@ -207,7 +207,11 @@ public class SplitTunnel : ISplitTunnel, IServiceSettingsAware
             _folderMonitor.Stop();
             ClearDomainSplitTunnelState();
 
-            if (state.Error == VpnError.None)
+            bool shouldTearDownSplitTunnel =
+                state.DisconnectionIntent is DisconnectionIntent.UserRequested or DisconnectionIntent.Maintenance ||
+                (state.Error == VpnError.None && _serviceSettings.KillSwitchMode == ProtonVPN.Common.Legacy.KillSwitch.KillSwitchMode.Off);
+
+            if (shouldTearDownSplitTunnel)
             {
                 DisableSplitTunnel();
                 _appFilter.RemoveAll();

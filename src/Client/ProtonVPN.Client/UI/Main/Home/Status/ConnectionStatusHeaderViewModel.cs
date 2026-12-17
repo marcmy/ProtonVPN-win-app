@@ -122,7 +122,7 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
 
     public bool IsDisconnected => _connectionManager.IsDisconnected;
 
-    public bool IsInternetUnavailable => IsDisconnected && _settings.IsAdvancedKillSwitchActive();
+    public bool IsInternetUnavailable => IsDisconnected && (_settings.IsAdvancedKillSwitchActive() || _connectionManager.IsNetworkBlocked);
 
     public bool IsTwoFactorRequired => _connectionManager.IsTwoFactorError;
 
@@ -131,7 +131,9 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
         {
             ConnectionStatus.Disconnected => _settings.IsAdvancedKillSwitchActive()
                 ? Localizer.Get("Home_ConnectionDetails_AdvancedKillSwitchActivated")
-                : Localizer.Get("Home_ConnectionDetails_Unprotected"),
+                : _connectionManager.IsNetworkBlocked
+                    ? Localizer.Get("Home_ConnectionDetails_KillSwitchActivated")
+                    : Localizer.Get("Home_ConnectionDetails_Unprotected"),
             ConnectionStatus.Connecting => _connectionManager.IsTwoFactorError
                 ? Localizer.Get("Home_ConnectionDetails_TwoFactorRequired_Title")
                 : Localizer.Get("Home_ConnectionDetails_Connecting"),
@@ -142,7 +144,7 @@ public partial class ConnectionStatusHeaderViewModel : ActivatableViewModelBase,
     public string ProtectionDescription =>
         _connectionManager.ConnectionStatus switch
         {
-            ConnectionStatus.Disconnected => _settings.IsAdvancedKillSwitchActive()
+            ConnectionStatus.Disconnected => IsInternetUnavailable
                 ? Localizer.Get("Home_ConnectionDetails_ConnectToRestoreConnection")
                 : Localizer.Get("Home_ConnectionDetails_UnprotectedSubLabel"),
             ConnectionStatus.Connecting => _connectionManager.IsTwoFactorError

@@ -35,14 +35,16 @@ public class VpnState
     public string Label { get; }
     public bool PortForwarding { get; }
     public ConnectionCertificate? ConnectionCertificate { get; }
+    public DisconnectionIntent DisconnectionIntent { get; }
 
     public VpnState(VpnStatus status, VpnProtocol vpnProtocol)
         : this(status, VpnError.None, string.Empty, string.Empty, 0, vpnProtocol)
     {
     }
 
-    public VpnState(VpnStatus status, VpnError error, VpnProtocol vpnProtocol)
-        : this(status, error, string.Empty, string.Empty, 0, vpnProtocol)
+    public VpnState(VpnStatus status, VpnError error, VpnProtocol vpnProtocol,
+        DisconnectionIntent disconnectionIntent = DisconnectionIntent.Unexpected)
+        : this(status, error, string.Empty, string.Empty, 0, vpnProtocol, disconnectionIntent: disconnectionIntent)
     {
     }
 
@@ -54,11 +56,13 @@ public class VpnState
         VpnProtocol = vpnProtocol;
         OpenVpnAdapter = openVpnAdapter;
         Label = label;
+        DisconnectionIntent = DisconnectionIntent.Unexpected;
     }
 
     public VpnState(VpnStatus status, VpnError error, string? localIp, string? remoteIp, int endpointPort, VpnProtocol vpnProtocol,
         bool portForwarding = false, OpenVpnAdapter? openVpnAdapter = null, string label = "",
-        ConnectionCertificate? connectionCertificate = null)
+        ConnectionCertificate? connectionCertificate = null,
+        DisconnectionIntent disconnectionIntent = DisconnectionIntent.Unexpected)
     {
         Status = status;
         Error = error;
@@ -70,5 +74,6 @@ public class VpnState
         OpenVpnAdapter = openVpnAdapter;
         Label = label;
         ConnectionCertificate = connectionCertificate;
+        DisconnectionIntent = disconnectionIntent;
     }
 }

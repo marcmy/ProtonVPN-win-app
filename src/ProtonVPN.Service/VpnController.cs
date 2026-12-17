@@ -62,6 +62,7 @@ public class VpnController : IVpnController
     private readonly ILocalAgent _localAgent;
     private readonly ILocalAgentEventReceiver _localAgentEventReceiver;
     private readonly IFolderAppMonitor _folderAppMonitor;
+    private readonly IMaintenanceShutdownCoordinator _maintenanceShutdownCoordinator;
 
     public VpnController(
         ILogger logger,
@@ -77,7 +78,8 @@ public class VpnController : IVpnController
         ILocalAgent localAgent,
         ILocalAgentEventReceiver localAgentEventReceiver,
         IServerHealthProbeService serverHealthProbeService,
-        IFolderAppMonitor folderAppMonitor)
+        IFolderAppMonitor folderAppMonitor,
+        IMaintenanceShutdownCoordinator maintenanceShutdownCoordinator)
     {
         _logger = logger;
         _serviceSettings = serviceSettings;
@@ -93,6 +95,7 @@ public class VpnController : IVpnController
         _localAgentEventReceiver = localAgentEventReceiver;
         _serverHealthProbeService = serverHealthProbeService;
         _folderAppMonitor = folderAppMonitor;
+        _maintenanceShutdownCoordinator = maintenanceShutdownCoordinator;
     }
 
     public async Task Connect(ConnectionRequestIpcEntity connectionRequest, CancellationToken cancelToken)
@@ -140,12 +143,36 @@ public class VpnController : IVpnController
         Ensure.NotNull(disconnectionRequest, nameof(disconnectionRequest));
         _controllerRetryManager.EnforceRetryId(disconnectionRequest);
 
-        _logger.Info<DisconnectLog>($"Disconnect requested (Error: {disconnectionRequest.ErrorType})");
+        _logger.Info<DisconnectLog>($"Disconnect requested (Error: {disconnectionRequest.ErrorType}, Intent: {disconnectionRequest.Intent})");
         _serviceSettings.Apply(disconnectionRequest.Settings);
 
         VpnError error = _entityMapper.Map<VpnErrorTypeIpcEntity, VpnError>(disconnectionRequest.ErrorType);
+        DisconnectionIntent intent = _entityMapper.Map<DisconnectionIntentIpcEntity, DisconnectionIntent>(disconnectionRequest.Intent);
 
-        _stateMachine.Disconnect(error);
+        _stateMachine.Disconnect(error, intent);
+    }
+
+    public async Task<MaintenanceShutdownResponseIpcEntity> PrepareMaintenanceShutdown(
+        MaintenanceShutdownRequestIpcEntity request,
+        CancellationToken cancelToken)
+    {
+        Ensure.NotNull(request, nameof(request));
+
+        _logger.Info<DisconnectLog>($"Maintenance shutdown requested (Reason: '{request.Reason}')");
+        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
+
+        MaintenanceShutdownResult result = await _stateMachine.PrepareMaintenanceShutdownAsync(request.Reason, cancelToken);
+
+        return new MaintenanceShutdownResponseIpcEntity
+        {
+            WasConnectionActive = result.WasConnectionActive,
+            WasKillSwitchArmed = result.WasKillSwitchArmed,
+            KillSwitchMode = (KillSwitchModeIpcEntity)result.KillSwitchMode,
+            IsPersistentProtectionVerified = result.IsPersistentProtectionVerified,
+            LastVpnProtocol = _entityMapper.Map<VpnProtocol, VpnProtocolIpcEntity>(result.LastVpnProtocol),
+            LastEndpointIp = result.LastEndpointIp,
+            LastLabel = result.LastLabel,
+        };
     }
 
     public async Task UpdateLocalAgentTlsCredentialsAsync(LocalAgentTlsCredentialsIpcEntity credentialsIpcEntity, CancellationToken cancelToken)

@@ -74,9 +74,134 @@ internal static class SelfTests
             foreach (string path in new[] { "../escape", "/root", "C:/file", "a:stream", "NUL.dll", "COM1.txt", "file. ", "a//b" })
                 Reject(() => Paths.Relative(path), path);
             Reject(() => FixtureGuard.Assert(Path.GetPathRoot(root)!), "Non-fixture root");
+            RunWfpAndMaintenanceSelfTests();
             Console.WriteLine("All native FastPatch self-tests passed.");
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void RunWfpAndMaintenanceSelfTests()
+    {
+        Guid provider = WfpVerifier.ProtonPermanentProviderGuid;
+        Guid sublayer = WfpVerifier.ProtonPermanentSublayerGuid;
+
+        WfpFilterSummary[] fullBlock =
+        [
+            new(provider, sublayer, WfpVerifier.LayerAleAuthConnectV4, WfpVerifier.FwpmFilterFlagPersistent, WfpVerifier.FwpActionBlock, 0),
+            new(provider, sublayer, WfpVerifier.LayerAleAuthConnectV6, WfpVerifier.FwpmFilterFlagPersistent, WfpVerifier.FwpActionBlock, 0),
+            new(provider, sublayer, WfpVerifier.LayerAleAuthRecvAcceptV6, WfpVerifier.FwpmFilterFlagPersistent, WfpVerifier.FwpActionBlock, 0),
+        ];
+
+        Check(WfpVerifier.EvaluateFilters(fullBlock).IsVerified, "Expected full persistent IPv4+IPv6 block to verify.");
+
+        // Missing IPv6 recv-accept block must fail verification
+        Check(!WfpVerifier.EvaluateFilters(fullBlock[..2]).IsVerified, "Missing IPv6 recv-accept block must not verify.");
+
+        // Non-persistent filter must fail verification
+        WfpFilterSummary[] nonPersistent =
+        [
+            fullBlock[0] with { Flags = 0 },
+            fullBlock[1],
+            fullBlock[2],
+        ];
+        Check(!WfpVerifier.EvaluateFilters(nonPersistent).IsVerified, "Non-persistent IPv4 block must not verify.");
+
+        // Conditional (e.g., port 53 DnsLeakOnly) filter must NOT count as full persistent block
+        WfpFilterSummary[] conditionalOnly =
+        [
+            fullBlock[0] with { NumFilterConditions = 1 },
+            fullBlock[1],
+            fullBlock[2],
+        ];
+        Check(!WfpVerifier.EvaluateFilters(conditionalOnly).IsVerified, "Conditional-only filter must not verify as full block.");
+
+        // Wrong sublayer must fail verification
+        WfpFilterSummary[] wrongSublayer =
+        [
+            fullBlock[0] with { SublayerKey = Guid.NewGuid() },
+            fullBlock[1],
+            fullBlock[2],
+        ];
+        Check(!WfpVerifier.EvaluateFilters(wrongSublayer).IsVerified, "Wrong sublayer filter must not verify.");
+
+        // Read-only live WFP smoke probe (never mutates host WFP; when unelevated returns QuerySucceeded=false, IsVerified=false)
+        WfpVerificationResult liveProbe = new WfpVerifier().VerifyProtonPersistentBlock();
+        if (!liveProbe.QuerySucceeded)
+        {
+            Check(!liveProbe.IsVerified, "Failed WFP query must never report IsVerified=true.");
+        }
+
+        // Coordinator: active Standard KS with verified service + live WFP succeeds and marks tunnel torn down
+        var verifiedCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(true, true, true, true, "Soft", true, null),
+                controlOutcome: ServiceControlOutcome.Succeeded),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        MaintenancePreparationResult verifiedPrep = verifiedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main, VpnServices.WireGuard]);
+        Check(!verifiedPrep.ShouldAbort && verifiedPrep.IsPersistentProtectionVerified && verifiedPrep.TunnelWasTornDownForMaintenance,
+            "Verified active Standard KS maintenance preparation failed.");
+
+        // Coordinator: service claims verified OR fails, while live WFP is NOT verified -> MUST ABORT (never claim unverified protection!)
+        var unverifiedCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(true, true, true, true, "Soft", true, null),
+                controlOutcome: ServiceControlOutcome.Succeeded),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        MaintenancePreparationResult unverifiedPrep = unverifiedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(unverifiedPrep.ShouldAbort && !unverifiedPrep.IsPersistentProtectionVerified,
+            "Coordinator must abort when required persistent protection is not verified in live WFP.");
+
+        // Coordinator: disarmed Standard KS -> succeeds cleanly without arming or falsely claiming active protection
+        var disarmedCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(true, true, false, false, "Soft", false, null),
+                controlOutcome: ServiceControlOutcome.Succeeded),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        MaintenancePreparationResult disarmedPrep = disarmedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(!disarmedPrep.ShouldAbort && !disarmedPrep.IsPersistentProtectionVerified && !disarmedPrep.TunnelWasTornDownForMaintenance,
+            "Disarmed Standard KS maintenance preparation should proceed without falsely claiming protection.");
+
+        // Coordinator: legacy client/service (no pipe + ERROR_INVALID_SERVICE_CONTROL) -> warns and does not falsely claim protection
+        var legacyUnprotectedCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "not found"),
+                controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        MaintenancePreparationResult legacyUnprotectedPrep = legacyUnprotectedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(!legacyUnprotectedPrep.ShouldAbort && legacyUnprotectedPrep.IsLegacyInstallation && !legacyUnprotectedPrep.IsPersistentProtectionVerified,
+            "Legacy upgrade without WFP filters must be flagged legacy and unverified.");
+
+        // Coordinator: legacy client/service with live Advanced WFP filters -> truthfully verifies existing persistent filters
+        var legacyAdvancedCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "not found"),
+                controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        MaintenancePreparationResult legacyAdvancedPrep = legacyAdvancedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(!legacyAdvancedPrep.ShouldAbort && legacyAdvancedPrep.IsLegacyInstallation && legacyAdvancedPrep.IsPersistentProtectionVerified,
+            "Legacy upgrade with live persistent WFP filters should truthfully verify them.");
+    }
+
+    private sealed class FakeWfpVerifier(WfpVerificationResult result) : IWfpVerifier
+    {
+        public WfpVerificationResult VerifyProtonPersistentBlock() => result;
+    }
+
+    private sealed class FakeMaintenanceTransport(
+        int[] sessions,
+        MaintenanceHandshakeResult handshake,
+        ServiceControlOutcome controlOutcome) : IMaintenanceTransport
+    {
+        public int[] GetRunningClientSessionIds(string versionRoot) => sessions;
+        public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason) => handshake;
+        public bool WaitForClientExit(string versionRoot, TimeSpan timeout) => true;
+        public ServiceControlOutcome SendServiceMaintenanceControl() => controlOutcome;
+        public void WaitAfterServiceControl(TimeSpan delay) { }
     }
 
     private static MemoryStream Build(bool tamper = false, bool extra = false, bool duplicate = false, bool unsafePath = false)

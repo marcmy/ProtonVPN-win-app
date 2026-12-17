@@ -176,7 +176,7 @@ public class WireGuardConnection: IWireGuardConnection
 
         if (!_connectionTaskCompletionSource.Task.IsCompleted || !_connectionTaskCompletionSource.Task.Result)
         {
-            return LastError;
+            return LastError == VpnError.None ? VpnError.Unknown : LastError;
         }
 
         StartMonitoringNetworkTrafficAsync(_cts.Token);

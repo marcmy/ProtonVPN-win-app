@@ -44,6 +44,8 @@ namespace ProtonVPN.Service;
 
 internal partial class VpnService : ServiceBase
 {
+    public const int SERVICE_CONTROL_MAINTENANCE_SHUTDOWN = 128;
+
     public CancellationToken CancellationToken { get; private set; }
 
     private readonly CancellationTokenSource _cancellationTokenSource;
@@ -59,6 +61,7 @@ internal partial class VpnService : ServiceBase
     private readonly INrptWatchdogScheduler _nrptWatchdogScheduler;
     private readonly INrptWatchdogStarter _nrptWatchdogStarter;
     private readonly IVpnConnectionStateMachine _vpnConnectionStateMachine;
+    private readonly IMaintenanceShutdownCoordinator _maintenanceShutdownCoordinator;
 
     public VpnService(
         ILogger logger,
@@ -73,7 +76,8 @@ internal partial class VpnService : ServiceBase
         INrptWatchdogScheduler nrptWatchdogScheduler,
         INrptWatchdogStarter nrptWatchdogStarter,
         IVpnConnectionStateMachine vpnConnectionStateMachine,
-        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim)
+        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim,
+        IMaintenanceShutdownCoordinator maintenanceShutdownCoordinator)
     {
         _logger = logger;
         _issueReporter = issueReporter;
@@ -87,6 +91,7 @@ internal partial class VpnService : ServiceBase
         _nrptWatchdogStarter = nrptWatchdogStarter;
         _vpnConnectionStateMachine = vpnConnectionStateMachine;
         _portForwardingForAppsRouteShim = portForwardingForAppsRouteShim;
+        _maintenanceShutdownCoordinator = maintenanceShutdownCoordinator;
 
         powerEventNotifier.OnResume += OnPowerEventResume;
         _grpcServer.InvokingServiceStop += OnInvokingServiceStop;
@@ -145,15 +150,76 @@ internal partial class VpnService : ServiceBase
         }
     }
 
+    protected override void OnCustomCommand(int command)
+    {
+        if (command == SERVICE_CONTROL_MAINTENANCE_SHUTDOWN)
+        {
+            HandleMaintenanceShutdownCommand();
+            return;
+        }
+
+        base.OnCustomCommand(command);
+    }
+
+    internal void HandleMaintenanceShutdownCommand()
+    {
+        _logger.Info<AppServiceStopLog>("Received maintenance shutdown custom service control command.");
+        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
+
+        try
+        {
+            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(15));
+            MaintenanceShutdownResult result = _vpnConnectionStateMachine
+                .PrepareMaintenanceShutdownAsync("service-control", cts.Token)
+                .GetAwaiter()
+                .GetResult();
+            _logger.Info<AppServiceStopLog>(
+                $"Maintenance shutdown command completed (Active: {result.WasConnectionActive}, Armed: {result.WasKillSwitchArmed}, Mode: {result.KillSwitchMode}, Verified: {result.IsPersistentProtectionVerified}).");
+        }
+        catch (Exception ex)
+        {
+            _logger.Error<AppServiceStopFailedLog>("Maintenance shutdown custom command failed.", ex);
+        }
+    }
+
+    protected override void OnShutdown()
+    {
+        _logger.Info<AppServiceStopLog>("System is shutting down; preserving armed kill switch protection.");
+        LogEvent("Service is shutting down");
+
+        try
+        {
+            _portForwardingForAppsRouteShim.StopAsync().GetAwaiter().GetResult();
+            _vpnConnectionStateMachine.DisconnectAsync(DisconnectionIntent.Unexpected).GetAwaiter().GetResult();
+            _grpcServer.StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error<AppServiceStopFailedLog>("An error occurred during system shutdown.", ex);
+            LogEvent($"OnShutdown: {ex}");
+            _issueReporter.CaptureError(ex);
+        }
+        finally
+        {
+            _cancellationTokenSource.Cancel();
+        }
+
+        base.OnShutdown();
+    }
+
     protected override async void OnStop()
     {
         try
         {
-            _logger.Info<AppServiceStopLog>("Service is stopping");
+            DisconnectionIntent intent = _maintenanceShutdownCoordinator.IsMaintenanceShutdownRequested
+                ? DisconnectionIntent.Maintenance
+                : DisconnectionIntent.Unexpected;
+
+            _logger.Info<AppServiceStopLog>($"Service is stopping (DisconnectionIntent: {intent})");
             LogEvent("Service is stopping");
 
             await _portForwardingForAppsRouteShim.StopAsync();
-            await _vpnConnectionStateMachine.DisconnectAsync();
+            await _vpnConnectionStateMachine.DisconnectAsync(intent);
 
             if (!_ipv6.IsEnabled)
             {

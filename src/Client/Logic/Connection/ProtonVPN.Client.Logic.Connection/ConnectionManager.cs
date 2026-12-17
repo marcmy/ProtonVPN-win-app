@@ -21,22 +21,27 @@ using System.Data;
 using ProtonVPN.Client.EventMessaging.Contracts;
 using ProtonVPN.Client.Logic.Auth.Contracts;
 using ProtonVPN.Client.Logic.Auth.Contracts.Messages;
+using ProtonVPN.Client.Logic.Connection.Contracts;
 using ProtonVPN.Client.Logic.Connection.Contracts.Enums;
 using ProtonVPN.Client.Logic.Connection.Contracts.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Contracts.Messages;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Features;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Locations;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Locations.FreeServers;
 using ProtonVPN.Client.Logic.Connection.Contracts.RequestCreators;
+using ProtonVPN.Client.Logic.Connection.Contracts.SerializableEntities.Intents;
 using ProtonVPN.Client.Logic.Connection.Extensions;
 using ProtonVPN.Client.Logic.Connection.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Statistics;
+using ProtonVPN.Client.Logic.Profiles.Contracts.Models;
 using ProtonVPN.Client.Logic.Servers.Contracts;
 using ProtonVPN.Client.Logic.Servers.Contracts.Models;
 using ProtonVPN.Client.Logic.Services.Contracts;
 using ProtonVPN.Client.Settings.Contracts;
 using ProtonVPN.Common.Core.Extensions;
+using ProtonVPN.Common.Legacy.Abstract;
 using ProtonVPN.Crypto.Contracts;
 using ProtonVPN.EntityMapping.Contracts;
 using ProtonVPN.Logging.Contracts;
@@ -48,6 +53,7 @@ using ProtonVPN.ProcessCommunication.Contracts.Entities.LocalAgent;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
 using ProtonVPN.StatisticalEvents.Contracts.Dimensions;
 using ConnectionDetails = ProtonVPN.Client.Logic.Connection.Contracts.Models.ConnectionDetails;
+using DisconnectionIntent = ProtonVPN.Common.Core.Networking.DisconnectionIntent;
 using IpAddressInfo = ProtonVPN.Common.Core.Vpn.IpAddressInfo;
 using VpnProtocol = ProtonVPN.Common.Core.Networking.VpnProtocol;
 
@@ -76,12 +82,15 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     private readonly IConnectionStatisticalEventsManager _statisticalEventManager;
     private readonly IConnectionKeyManager _connectionKeyManager;
     private readonly IServersUpdater _serversUpdater;
+    private readonly IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
 
     private DateTime _minReconnectionDateUtc = DateTime.MinValue;
 
     private bool _isNetworkBlocked;
     private bool _isConnectionStatusHandled;
     private bool _isGuestHoleActive;
+    private bool _wasNetworkBlockedBeforeGuestHole;
+    private volatile bool _isMaintenanceShutdownInProgress;
 
     private VpnStateIpcEntity? _cachedMessage;
     private IpAddressInfo? _cachedServerIpAddress;
@@ -102,6 +111,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     public bool IsNetworkBlocked => _isNetworkBlocked;
     public bool IsTwoFactorError => !IsDisconnected && _currentError.IsTwoFactorError();
     public bool IsMobileHotspotError => _currentError == VpnErrorTypeIpcEntity.InterfaceHasForwardingEnabled;
+    public bool IsMaintenanceShutdownInProgress => _isMaintenanceShutdownInProgress;
 
     public ConnectionManager(
         ILogger logger,
@@ -119,7 +129,8 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         IGuestHoleDisconnectionRequestCreator guestHoleDisconnectionRequestCreator,
         IConnectionStatisticalEventsManager statisticalEventManager,
         IConnectionKeyManager connectionKeyManager,
-        IServersUpdater serversUpdater)
+        IServersUpdater serversUpdater,
+        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null)
     {
         _logger = logger;
         _settings = settings;
@@ -137,15 +148,29 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         _statisticalEventManager = statisticalEventManager;
         _connectionKeyManager = connectionKeyManager;
         _serversUpdater = serversUpdater;
+        _maintenanceReconnectStorage = maintenanceReconnectStorage;
+    }
+
+    public Task ConnectAsync(
+        VpnTriggerDimension connectionTrigger,
+        IConnectionIntent? connectionIntent = null)
+    {
+        return ConnectAsync(connectionTrigger, connectionIntent, reconnectPreference: null);
     }
 
     public async Task ConnectAsync(
         VpnTriggerDimension connectionTrigger,
-        IConnectionIntent? connectionIntent = null)
+        IConnectionIntent? connectionIntent,
+        ConnectionReconnectPreference? reconnectPreference)
     {
+        if (reconnectPreference is null)
+        {
+            _maintenanceReconnectStorage?.Clear();
+        }
+
         if (_isGuestHoleActive)
         {
-            await DisconnectFromGuestHoleAsync();
+            await DisconnectFromGuestHoleAsync(DisconnectionIntent.Unexpected, VpnError.NoneKeepEnabledKillSwitch);
         }
 
         _statisticalEventManager.SetConnectionAttempt(connectionTrigger, ConnectionStatus);
@@ -159,7 +184,9 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
         await _serversUpdater.UpdateOverdueLoadsAsync();
 
-        ConnectionRequestIpcEntity request = await _connectionRequestCreator.CreateAsync(connectionIntent);
+        ConnectionRequestIpcEntity request = reconnectPreference is null
+            ? await _connectionRequestCreator.CreateAsync(connectionIntent)
+            : await _connectionRequestCreator.CreateAsync(connectionIntent, reconnectPreference);
 
         await SendRequestIfValidAsync(request);
     }
@@ -172,6 +199,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
             throw new GuestHoleException("No guest hole servers provided.");
         }
 
+        _wasNetworkBlockedBeforeGuestHole = _isNetworkBlocked;
         CurrentConnectionIntent = null;
 
         ConnectionRequestIpcEntity request = await _guestHoleConnectionRequestCreator.CreateAsync(servers);
@@ -180,11 +208,23 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         await _vpnServiceCaller.ConnectAsync(request);
     }
 
-    public async Task DisconnectFromGuestHoleAsync()
+    public Task DisconnectFromGuestHoleAsync()
+    {
+        DisconnectionIntent intent = _wasNetworkBlockedBeforeGuestHole
+            ? DisconnectionIntent.Unexpected
+            : DisconnectionIntent.UserRequested;
+        VpnError error = _wasNetworkBlockedBeforeGuestHole
+            ? VpnError.NoneKeepEnabledKillSwitch
+            : VpnError.None;
+
+        return DisconnectFromGuestHoleAsync(intent, error);
+    }
+
+    private async Task DisconnectFromGuestHoleAsync(DisconnectionIntent intent, VpnError error)
     {
         CurrentConnectionIntent = null;
 
-        DisconnectionRequestIpcEntity request = _guestHoleDisconnectionRequestCreator.Create();
+        DisconnectionRequestIpcEntity request = _guestHoleDisconnectionRequestCreator.Create(error, intent);
 
         await _vpnServiceCaller.DisconnectAsync(request);
     }
@@ -219,7 +259,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         {
             _logger.Error<ConnectionErrorLog>($"Failed to connect due to '{error}' error detected.");
 
-            await DisconnectAsync(VpnTriggerDimension.Auto);
+            await DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected, error);
 
             _eventMessageSender.Send(new ConnectionErrorMessage { VpnError = error });
             return false;
@@ -253,7 +293,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         IConnectionIntent? connectionIntent = CurrentConnectionIntent;
         if (connectionIntent is null)
         {
-            await DisconnectAsync(VpnTriggerDimension.Auto);
+            await DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected);
             return false;
         }
 
@@ -272,17 +312,88 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         return await SendRequestIfValidAsync(request);
     }
 
-    public async Task DisconnectAsync(VpnTriggerDimension disconnectionTrigger)
+    public Task DisconnectAsync(VpnTriggerDimension disconnectionTrigger)
     {
+        return DisconnectAsync(disconnectionTrigger, DisconnectionIntent.UserRequested, VpnError.None);
+    }
+
+    public async Task DisconnectAsync(
+        VpnTriggerDimension disconnectionTrigger,
+        DisconnectionIntent disconnectionIntent,
+        VpnError vpnError = VpnError.None)
+    {
+        if (disconnectionIntent == DisconnectionIntent.UserRequested)
+        {
+            _maintenanceReconnectStorage?.Clear();
+        }
+
         _statisticalEventManager.SetDisconnectionAttempt(disconnectionTrigger, ConnectionStatus);
 
-        _logger.Info<ConnectTriggerLog>($"[CONNECTION_PROCESS] Disconnection attempt. Triggered by {disconnectionTrigger}.", stackTraceDepth: 2);
+        _logger.Info<ConnectTriggerLog>(
+            $"[CONNECTION_PROCESS] Disconnection attempt (Intent: {disconnectionIntent}, Error: {vpnError}). Triggered by {disconnectionTrigger}.",
+            stackTraceDepth: 2);
 
         CurrentConnectionIntent = null;
 
-        DisconnectionRequestIpcEntity request = _disconnectionRequestCreator.Create();
+        DisconnectionRequestIpcEntity request = _disconnectionRequestCreator.Create(vpnError, disconnectionIntent);
 
         await _vpnServiceCaller.DisconnectAsync(request);
+    }
+
+    public async Task<MaintenanceShutdownResponseIpcEntity?> PrepareMaintenanceShutdownAsync(
+        string reason,
+        CancellationToken cancellationToken = default)
+    {
+        _isMaintenanceShutdownInProgress = true;
+        bool wasActive = !IsDisconnected && !_isGuestHoleActive;
+
+        try
+        {
+            if (wasActive && CurrentConnectionIntent is not null)
+            {
+                ConnectionDetails? details = CurrentConnectionDetails;
+                MaintenanceReconnectState state = new()
+                {
+                    ProfileId = CurrentConnectionIntent is IConnectionProfile profile ? profile.Id : null,
+                    ConnectionIntent = _entityMapper.Map<IConnectionIntent, SerializableConnectionIntent>(CurrentConnectionIntent),
+                    Preference = details is null
+                        ? null
+                        : new ConnectionReconnectPreference
+                        {
+                            PreferredServerId = details.ServerId,
+                            PreferredPhysicalServerId = details.PhysicalServerId,
+                            PreferredEntryIp = details.EntryIpAddress,
+                            PreferredLabel = details.PhysicalServer.Label,
+                            PreferredProtocol = details.Protocol,
+                        },
+                    CreatedAtUtc = DateTime.UtcNow,
+                    WasKillSwitchArmed = _isNetworkBlocked || _settings.IsKillSwitchEnabled,
+                };
+                _maintenanceReconnectStorage?.Save(state);
+            }
+            else
+            {
+                _maintenanceReconnectStorage?.Clear();
+            }
+
+            Result<MaintenanceShutdownResponseIpcEntity> response = await _vpnServiceCaller.PrepareMaintenanceShutdownAsync(
+                new MaintenanceShutdownRequestIpcEntity { Reason = reason },
+                cancellationToken);
+
+            if (response.Success && response.Value is not null)
+            {
+                return response.Value;
+            }
+
+            _isMaintenanceShutdownInProgress = false;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            _isMaintenanceShutdownInProgress = false;
+            _logger.Error<ConnectLog>("Failed to prepare maintenance shutdown with VPN service.", ex);
+            return null;
+        }
     }
 
     public async Task HandleAsync(VpnStateIpcEntity message)

@@ -150,7 +150,7 @@ internal class OpenVpnConnection : IOpenVpnConnection
         bool isConnected = _connectionTaskCompletionSource.Task.Result;
         if (!isConnected)
         {
-            return _disconnectError;
+            return _disconnectError == VpnError.None ? VpnError.Unknown : _disconnectError;
         }
 
         return VpnError.None;

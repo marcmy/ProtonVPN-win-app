@@ -212,7 +212,7 @@ public class ClientControllerSender : IClientController, IClientControllerSender
 
     private static string GetVpnStatusLogMessage(VpnState state)
     {
-        return $"Status '{state.Status}', Error: '{state.Error}', LocalIp: '{state.LocalIp}', " +
+        return $"Status '{state.Status}', Error: '{state.Error}', Intent: '{state.DisconnectionIntent}', LocalIp: '{state.LocalIp}', " +
             $"RemoteIp: '{state.RemoteIp}', Port: {state.EndpointPort}, Label: '{state.Label}', " +
             $"VpnProtocol: '{state.VpnProtocol}', OpenVpnAdapter: '{state.OpenVpnAdapter}'";
     }
@@ -225,10 +225,11 @@ public class ClientControllerSender : IClientController, IClientControllerSender
 
     private VpnStateIpcEntity CreateVpnStateIpcEntity(VpnState state)
     {
-        bool killSwitchEnabled = _killSwitch.GetExpectedLeakProtectionStatus(state);
+        bool killSwitchEnabled = _killSwitch.GetExpectedLeakProtectionStatus(state) &&
+            _killSwitch.IsLeakProtectionActive(state);
         if (!killSwitchEnabled)
         {
-            _vpnState = new VpnState(state.Status, state.Error, state.VpnProtocol);
+            _vpnState = new VpnState(state.Status, state.Error, state.VpnProtocol, state.DisconnectionIntent);
         }
 
         return new VpnStateIpcEntity
@@ -242,6 +243,7 @@ public class ClientControllerSender : IClientController, IClientControllerSender
             VpnProtocol = _entityMapper.Map<VpnProtocol, VpnProtocolIpcEntity>(state.VpnProtocol),
             Label = state.Label,
             ConnectionCertificatePem = state.ConnectionCertificate?.Pem,
+            DisconnectionIntent = _entityMapper.Map<DisconnectionIntent, DisconnectionIntentIpcEntity>(state.DisconnectionIntent),
         };
     }
 

@@ -25,13 +25,17 @@ using ProtonVPN.Client.Logic.Auth.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts;
 using ProtonVPN.Client.Logic.Connection.Contracts.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Contracts.Messages;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
+using ProtonVPN.Client.Logic.Connection.Contracts.SerializableEntities.Intents;
+using ProtonVPN.Client.Logic.Profiles.Contracts;
 using ProtonVPN.Client.Logic.Recents.Contracts;
 using ProtonVPN.Client.Logic.Recents.Contracts.Messages;
 using ProtonVPN.Client.Logic.Servers.Cache;
 using ProtonVPN.Client.Logic.Servers.Contracts.Messages;
 using ProtonVPN.Client.Settings.Contracts;
 using ProtonVPN.Common.Core.Extensions;
+using ProtonVPN.EntityMapping.Contracts;
 using ProtonVPN.StatisticalEvents.Contracts.Dimensions;
 
 namespace ProtonVPN.Client.Handlers;
@@ -52,6 +56,9 @@ public class AutoConnectTriggerHandler : IHandler,
     private readonly IServersCache _serversCache;
     private readonly IGuestHoleManager _guestHoleManager;
     private readonly IUserAuthenticator _userAuthenticator;
+    private readonly IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
+    private readonly IProfilesManager? _profilesManager;
+    private readonly IEntityMapper? _entityMapper;
 
     private bool _isHandled;
 
@@ -66,7 +73,10 @@ public class AutoConnectTriggerHandler : IHandler,
         ISettings settings,
         IServersCache serversCache,
         IGuestHoleManager guestHoleManager,
-        IUserAuthenticator userAuthenticator)
+        IUserAuthenticator userAuthenticator,
+        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null,
+        IProfilesManager? profilesManager = null,
+        IEntityMapper? entityMapper = null)
     {
         _connectionManager = connectionManager;
         _recentConnectionsManager = recentConnectionsManager;
@@ -74,6 +84,9 @@ public class AutoConnectTriggerHandler : IHandler,
         _serversCache = serversCache;
         _guestHoleManager = guestHoleManager;
         _userAuthenticator = userAuthenticator;
+        _maintenanceReconnectStorage = maintenanceReconnectStorage;
+        _profilesManager = profilesManager;
+        _entityMapper = entityMapper;
     }
 
     public void Receive(LoggedOutMessage message)
@@ -141,12 +154,42 @@ public class AutoConnectTriggerHandler : IHandler,
 
         _isHandled = true;
 
+        MaintenanceReconnectState? maintenanceState = _maintenanceReconnectStorage?.Load();
+        if (maintenanceState is not null)
+        {
+            _maintenanceReconnectStorage!.Clear();
+            if (_connectionManager.IsDisconnected)
+            {
+                await ReconnectAfterMaintenanceAsync(maintenanceState);
+                return;
+            }
+        }
+
         if (_userAuthenticator.IsAutoLogin == true &&
             _settings.IsAutoConnectEnabled &&
             _connectionManager.IsDisconnected)
         {
             await AutoConnectAsync();
         }
+    }
+
+    private async Task ReconnectAfterMaintenanceAsync(MaintenanceReconnectState maintenanceState)
+    {
+        IConnectionIntent? intent = null;
+
+        if (maintenanceState.ProfileId.HasValue && _profilesManager is not null)
+        {
+            intent = _profilesManager.GetById(maintenanceState.ProfileId.Value);
+        }
+
+        if (intent is null && maintenanceState.ConnectionIntent is not null && _entityMapper is not null)
+        {
+            intent = _entityMapper.Map<SerializableConnectionIntent, IConnectionIntent>(maintenanceState.ConnectionIntent);
+        }
+
+        intent ??= _recentConnectionsManager.GetDefaultConnection();
+
+        await _connectionManager.ConnectAsync(VpnTriggerDimension.Auto, intent, maintenanceState.Preference);
     }
 
     private bool HasValidConnectionCertificate()

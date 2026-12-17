@@ -50,4 +50,7 @@ public class VpnStateIpcEntity
 
     [DataMember(Order = 9)]
     public string ConnectionCertificatePem { get; set; }
+
+    [DataMember(Order = 10)]
+    public DisconnectionIntentIpcEntity DisconnectionIntent { get; set; }
 }

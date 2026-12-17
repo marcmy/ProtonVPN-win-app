@@ -19,6 +19,7 @@
 
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using NSubstitute;
+using ProtonVPN.Client.Common.Messages;
 using ProtonVPN.Client.Handlers;
 using ProtonVPN.Client.Logic.Auth.Contracts;
 using ProtonVPN.Client.Logic.Auth.Contracts.Models;
@@ -26,12 +27,19 @@ using ProtonVPN.Client.Logic.Connection.Contracts;
 using ProtonVPN.Client.Logic.Connection.Contracts.Enums;
 using ProtonVPN.Client.Logic.Connection.Contracts.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Contracts.Messages;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
+using ProtonVPN.Client.Logic.Connection.Contracts.SerializableEntities.Intents;
+using ProtonVPN.Client.Logic.Profiles.Contracts;
 using ProtonVPN.Client.Logic.Recents.Contracts;
 using ProtonVPN.Client.Logic.Recents.Contracts.Messages;
 using ProtonVPN.Client.Logic.Servers.Cache;
 using ProtonVPN.Client.Logic.Servers.Contracts.Messages;
+using ProtonVPN.Client.Logic.Services.Contracts;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Common.Core.Networking;
+using ProtonVPN.EntityMapping.Contracts;
+using ProtonVPN.ProcessCommunication.Client;
 using ProtonVPN.StatisticalEvents.Contracts.Dimensions;
 
 namespace ProtonVPN.Integration.Tests.Handlers;
@@ -120,6 +128,82 @@ public class AutoConnectTriggerHandlerTest
         await connectionManager.Received(1).ConnectAsync(
             VpnTriggerDimension.Auto,
             expectedConnectionIntent);
+    }
+
+    [TestMethod]
+    public async Task Receive_WhenMaintenanceReconnectStateExists_ReconnectsWithPreferenceEvenWhenAutoConnectDisabled()
+    {
+        // Arrange
+        bool isGuestHoleActive = false;
+        IConnectionIntent restoredIntent = ConnectionIntent.Default;
+        ConnectionReconnectPreference preference = new()
+        {
+            PreferredServerId = "srv-ch-1",
+            PreferredPhysicalServerId = "phys-ch-1",
+            PreferredEntryIp = "198.51.100.77",
+            PreferredProtocol = VpnProtocol.WireGuardUdp,
+        };
+        MaintenanceReconnectState storedState = new()
+        {
+            ConnectionIntent = new SerializableConnectionIntent(),
+            Preference = preference,
+            CreatedAtUtc = DateTime.UtcNow,
+            WasKillSwitchArmed = true,
+        };
+
+        IConnectionManager connectionManager = Substitute.For<IConnectionManager>();
+        IRecentConnectionsManager recentConnectionsManager = Substitute.For<IRecentConnectionsManager>();
+        ISettings settings = Substitute.For<ISettings>();
+        IServersCache serversCache = Substitute.For<IServersCache>();
+        IGuestHoleManager guestHoleManager = Substitute.For<IGuestHoleManager>();
+        IUserAuthenticator userAuthenticator = Substitute.For<IUserAuthenticator>();
+        IMaintenanceReconnectStorage storage = Substitute.For<IMaintenanceReconnectStorage>();
+        IProfilesManager profilesManager = Substitute.For<IProfilesManager>();
+        IEntityMapper entityMapper = Substitute.For<IEntityMapper>();
+
+        ConfigureAutoConnectPrerequisites(
+            connectionManager,
+            settings,
+            serversCache,
+            guestHoleManager,
+            userAuthenticator,
+            () => isGuestHoleActive);
+        settings.IsAutoConnectEnabled.Returns(false); // Auto-connect OFF, maintenance reconnect MUST STILL run!
+        storage.Load().Returns(storedState);
+        entityMapper.Map<SerializableConnectionIntent, IConnectionIntent>(storedState.ConnectionIntent).Returns(restoredIntent);
+
+        AutoConnectTriggerHandler handler = new(
+            connectionManager,
+            recentConnectionsManager,
+            settings,
+            serversCache,
+            guestHoleManager,
+            userAuthenticator,
+            storage,
+            profilesManager,
+            entityMapper);
+
+        // Act
+        SetHandlerReady(handler);
+
+        // Assert
+        storage.Received(1).Clear();
+        await connectionManager.Received(1).ConnectAsync(VpnTriggerDimension.Auto, restoredIntent, preference);
+    }
+
+    [TestMethod]
+    public void ApplicationStoppedMessageHandler_MaintenanceExit_DoesNotStopVpnService()
+    {
+        IServiceManager serviceManager = Substitute.For<IServiceManager>();
+        IClientControllerListener listener = Substitute.For<IClientControllerListener>();
+        INamedPipesConnectionFactory pipeFactory = Substitute.For<INamedPipesConnectionFactory>();
+        ApplicationStoppedMessageHandler handler = new(serviceManager, [], listener, pipeFactory);
+
+        handler.Receive(new ApplicationStoppedMessage { IsMaintenanceExit = true });
+        serviceManager.DidNotReceive().Stop();
+
+        handler.Receive(new ApplicationStoppedMessage { IsMaintenanceExit = false });
+        serviceManager.Received(1).Stop();
     }
 
     private static void ConfigureAutoConnectPrerequisites(

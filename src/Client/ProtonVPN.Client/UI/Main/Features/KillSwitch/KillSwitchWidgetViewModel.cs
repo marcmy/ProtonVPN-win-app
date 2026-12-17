@@ -46,7 +46,9 @@ public partial class KillSwitchWidgetViewModel : FeatureWidgetViewModelBase
 
     public string WarningMessage => ConnectionManager.IsConnected
         ? Localizer.Get("Flyouts_KillSwitch_Warning_Connected")
-        : Localizer.Get("Flyouts_KillSwitch_Warning_Disconnected");
+        : KillSwitchMode == KillSwitchMode.Advanced
+            ? Localizer.Get("Flyouts_KillSwitch_Warning_Disconnected")
+            : Localizer.Get("Flyouts_KillSwitch_Standard_Warning_Disconnected");
 
     public string SuccessMessage => KillSwitchMode == KillSwitchMode.Advanced
         ? Localizer.Get("Flyouts_KillSwitch_Advanced_Success")
@@ -59,10 +61,11 @@ public partial class KillSwitchWidgetViewModel : FeatureWidgetViewModelBase
     public KillSwitchMode KillSwitchMode => Settings.KillSwitchMode;
 
     public bool IsInfoMessageVisible => !IsKillSwitchEnabled
-                                     || (!ConnectionManager.IsConnected && KillSwitchMode == KillSwitchMode.Standard);
+                                     || (!ConnectionManager.IsConnected && KillSwitchMode == KillSwitchMode.Standard && !ConnectionManager.IsNetworkBlocked);
 
     public bool IsWarningMessageVisible => IsKillSwitchEnabled
-                                        && KillSwitchMode == KillSwitchMode.Advanced;
+                                        && (KillSwitchMode == KillSwitchMode.Advanced
+                                            || (KillSwitchMode == KillSwitchMode.Standard && ConnectionManager.IsDisconnected && ConnectionManager.IsNetworkBlocked));
 
     public bool IsSuccessMessageVisible => IsKillSwitchEnabled && ConnectionManager.IsConnected;
 
@@ -159,6 +162,7 @@ public partial class KillSwitchWidgetViewModel : FeatureWidgetViewModelBase
     {
         OnPropertyChanged(nameof(WarningMessage));
         OnPropertyChanged(nameof(IsInfoMessageVisible));
+        OnPropertyChanged(nameof(IsWarningMessageVisible));
         OnPropertyChanged(nameof(IsSuccessMessageVisible));
         OnPropertyChanged(nameof(IsAdvancedKillSwitchInfoMessageVisible));
     }

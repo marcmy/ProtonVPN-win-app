@@ -20,9 +20,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.ServiceProcess;
 using Autofac;
 using ProtonVPN.Api.Installers;
+using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Common.Installers.Extensions;
 using ProtonVPN.Common.Legacy.OS.Processes;
 using ProtonVPN.Configurations.Contracts;
@@ -35,6 +37,8 @@ using ProtonVPN.Logging.Contracts.Events.AppServiceLogs;
 using ProtonVPN.Logging.Installers;
 using ProtonVPN.Native.PInvoke;
 using ProtonVPN.OperatingSystems.Network.Installers;
+using ProtonVPN.Service.KillSwitch;
+using ProtonVPN.Service.ProcessCommunication;
 using ProtonVPN.Service.Settings;
 using ProtonVPN.Service.StateMachine;
 using ProtonVPN.Update.Installers;
@@ -105,7 +109,8 @@ internal class Bootstrapper
     {
         Resolve<IServiceSettings>().SettingsChanged += (_, e) =>
         {
-            IEnumerable<IServiceSettingsAware> instances = Resolve<IEnumerable<IServiceSettingsAware>>();
+            IEnumerable<IServiceSettingsAware> instances = Resolve<IEnumerable<IServiceSettingsAware>>()
+                .OrderBy(instance => instance is IKillSwitch ? 0 : instance is IClientControllerSender ? 2 : 1);
             foreach (IServiceSettingsAware instance in instances)
             {
                 instance.OnServiceSettingsChanged(e);
@@ -124,7 +129,7 @@ internal class Bootstrapper
 
         TryCleanup<ILogger>(logger =>
             logger.Info<AppServiceLog>("Fatal exception caught, attempting to clean up before crash"));
-        TryCleanup<IVpnConnectionStateMachine>(sm => sm.Disconnect());
+        TryCleanup<IVpnConnectionStateMachine>(sm => sm.Disconnect(VpnError.Unknown, DisconnectionIntent.Unexpected));
         TryCleanup<IOpenVpnProcess>(p => p.Stop());
         TryCleanup<IOsProcesses>(p => p.KillProcesses(Resolve<IStaticConfiguration>().ClientName));
     }

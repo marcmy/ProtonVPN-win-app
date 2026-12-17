@@ -19,4 +19,7 @@
 
 namespace ProtonVPN.Client.Common.Messages;
 
-public class ApplicationStoppedMessage;
+public class ApplicationStoppedMessage
+{
+    public bool IsMaintenanceExit { get; init; }
+}

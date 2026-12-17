@@ -6,11 +6,20 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ProtonVPN.FastPatch.Native;
 
+internal enum ServiceControlOutcome
+{
+    Succeeded,
+    UnsupportedByLegacyService,
+    ServiceNotRunning,
+    Failed,
+}
+
 internal sealed class VpnServices : IDisposable
 {
     private readonly ScHandle manager;
     private readonly List<Service> services = [];
     public const string Main = "ProtonVPN Service", WireGuard = "ProtonVPN WireGuard";
+    public const uint MaintenanceShutdownControlCode = 128;
     public VpnServices(string versionDirectory)
     {
         manager = OpenSCManagerW(null, null, 1);
@@ -25,7 +34,7 @@ internal sealed class VpnServices : IDisposable
 
     private void Add(string name, string expected, bool optional)
     {
-        var handle = OpenServiceW(manager, name, 0x0001 | 0x0004 | 0x0010 | 0x0020);
+        var handle = OpenServiceW(manager, name, 0x0001 | 0x0004 | 0x0010 | 0x0020 | 0x0100);
         if (handle.IsInvalid)
         {
             int error = Marshal.GetLastWin32Error();
@@ -67,6 +76,33 @@ internal sealed class VpnServices : IDisposable
     }
 
     public string[] Running() => services.Where(s => Stable(s) == 4).Select(s => s.Name).ToArray();
+
+    public ServiceControlOutcome SendMaintenanceShutdownControl()
+    {
+        Service? mainService = services.FirstOrDefault(s => s.Name.Equals(Main, StringComparison.OrdinalIgnoreCase));
+        if (mainService is null)
+        {
+            return ServiceControlOutcome.ServiceNotRunning;
+        }
+
+        if (Stable(mainService) != 4)
+        {
+            return ServiceControlOutcome.ServiceNotRunning;
+        }
+
+        if (ControlService(mainService.Handle, MaintenanceShutdownControlCode, out _))
+        {
+            return ServiceControlOutcome.Succeeded;
+        }
+
+        int error = Marshal.GetLastWin32Error();
+        return error switch
+        {
+            1052 => ServiceControlOutcome.UnsupportedByLegacyService, // ERROR_INVALID_SERVICE_CONTROL
+            1062 => ServiceControlOutcome.ServiceNotRunning, // ERROR_SERVICE_NOT_ACTIVE
+            _ => ServiceControlOutcome.Failed,
+        };
+    }
 
     public void Stop()
     {
@@ -172,8 +208,13 @@ internal static class VpnProcesses
 {
     public static bool IsClientRunning(string versionRoot)
     {
+        return GetRunningClientSessionIds(versionRoot).Length > 0;
+    }
+
+    public static int[] GetRunningClientSessionIds(string versionRoot)
+    {
         string expected = Path.Combine(versionRoot, "ProtonVPN.Client.exe");
-        bool found = false;
+        var sessions = new HashSet<int>();
         foreach (var process in Process.GetProcessesByName("ProtonVPN.Client"))
         using (process)
         {
@@ -191,9 +232,26 @@ internal static class VpnProcesses
                 if (WaitForSingleObject(handle, 0) == 0) continue;
                 throw new Win32Exception(Marshal.GetLastWin32Error(), "Identify existing client");
             }
-            found |= path.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase);
+            if (path.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase))
+            {
+                sessions.Add(process.SessionId);
+            }
         }
-        return found;
+        return sessions.OrderBy(id => id).ToArray();
+    }
+
+    public static bool WaitForClientExit(string versionRoot, TimeSpan timeout)
+    {
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < timeout)
+        {
+            if (!IsClientRunning(versionRoot))
+            {
+                return true;
+            }
+            Thread.Sleep(150);
+        }
+        return !IsClientRunning(versionRoot);
     }
 
     public static bool Stop(string root, string version, bool stopWatchdog)

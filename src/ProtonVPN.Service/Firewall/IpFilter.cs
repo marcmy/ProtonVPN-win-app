@@ -25,19 +25,23 @@ using ProtonVPN.NetworkFilter;
 
 namespace ProtonVPN.Service.Firewall;
 
-public class IpFilter : IStartable
+public class IpFilter : IIpFilter, IStartable
 {
     public static Guid DnsCalloutGuid = Guid.Parse("{10636af3-50d6-4f53-acb7-d5af33217fcb}");
     private readonly Guid _providerGuid = Guid.Parse("{20865f68-0b04-44da-bb83-2238622540fa}");
     private readonly Guid _sublayerGuid = Guid.Parse("{aa867e71-5765-4be3-9399-581585c226ce}");
 
     private readonly ILogger _logger;
+    private readonly IFirewallSublayer _permanentSublayerAdapter;
+    private readonly IFirewallSublayer _dynamicSublayerAdapter;
     private const int PERMANENT_SUBLAYER_WEIGHT = 1000;
     private const int DYNAMIC_SUBLAYER_WEIGHT = 1001;
 
     public IpFilter(ILogger logger)
     {
         _logger = logger;
+        _permanentSublayerAdapter = new FirewallSublayerAdapter(() => PermanentSublayer);
+        _dynamicSublayerAdapter = new FirewallSublayerAdapter(() => DynamicSublayer);
     }
 
     public void Start()
@@ -52,6 +56,14 @@ public class IpFilter : IStartable
 
     public Sublayer PermanentSublayer { get; private set; } = null!;
     public Sublayer DynamicSublayer { get; private set; } = null!;
+
+    IFirewallSublayer IIpFilter.PermanentSublayer => _permanentSublayerAdapter;
+    IFirewallSublayer IIpFilter.DynamicSublayer => _dynamicSublayerAdapter;
+
+    IFirewallSublayer IIpFilter.GetSublayer(SessionType type)
+    {
+        return type == SessionType.Dynamic ? _dynamicSublayerAdapter : _permanentSublayerAdapter;
+    }
 
     public Sublayer GetSublayer(SessionType type)
     {

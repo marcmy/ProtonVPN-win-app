@@ -19,12 +19,17 @@
 
 using System.Threading.Tasks;
 using ProtonVPN.Common.Core.Networking;
+using ProtonVPN.Common.Legacy.KillSwitch;
 using ProtonVPN.Service.SplitTunneling;
 
 namespace ProtonVPN.Service.StateMachine.SideEffects;
 
 internal interface IVpnStateSideEffects
 {
+    bool IsKillSwitchArmed { get; }
+    KillSwitchMode KillSwitchMode { get; }
     Task ApplyAsync(VpnState vpnState, State stateMachineState);
     void UpdateSplitTunnelContext(SplitTunnelContext context);
+    bool PrepareForShutdown(VpnState currentState, DisconnectionIntent intent);
+    bool VerifyPersistentProtectionActive();
 }

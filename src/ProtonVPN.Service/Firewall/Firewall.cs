@@ -41,7 +41,7 @@ internal class Firewall : IFirewall, IStartable
     private readonly ICalloutDriver _calloutDriver;
     private readonly IStaticConfiguration _staticConfig;
     private readonly IpLayer _ipLayer;
-    private readonly IpFilter _ipFilter;
+    private readonly IIpFilter _ipFilter;
     private readonly INrptWrapper _nrptWrapper;
 
     private readonly object _lock = new();
@@ -61,7 +61,7 @@ internal class Firewall : IFirewall, IStartable
         ICalloutDriver calloutDriver,
         IStaticConfiguration staticConfig,
         IpLayer ipLayer,
-        IpFilter ipFilter,
+        IIpFilter ipFilter,
         INrptWrapper nrptWrapper)
     {
         _logger = logger;
@@ -76,24 +76,61 @@ internal class Firewall : IFirewall, IStartable
 
     public bool? IsLocalAreaNetworkAccessEnabled => _lastParams?.IsLocalAreaNetworkAccessEnabled;
 
+    public bool VerifyPersistentLeakProtectionActive()
+    {
+        lock (_lock)
+        {
+            if (!LeakProtectionEnabled || !_lastParams.Persistent || _lastParams.DnsLeakOnly)
+            {
+                return false;
+            }
+
+            return GetPermanentFilterCountUnsafe() > 0;
+        }
+    }
+
+    public uint GetPermanentFilterCount()
+    {
+        lock (_lock)
+        {
+            return GetPermanentFilterCountUnsafe();
+        }
+    }
+
+    private uint GetPermanentFilterCountUnsafe()
+    {
+        try
+        {
+            return _ipFilter.PermanentSublayer.GetFilterCount();
+        }
+        catch (NetworkFilterException ex)
+        {
+            _logger.Error<FirewallLog>("An error occurred when querying permanent network filter count.", ex);
+            return 0;
+        }
+    }
+
     public void Start()
     {
-        if (_ipFilter.PermanentSublayer.GetFilterCount() > 0)
+        lock (_lock)
         {
-            _lastParams = new()
+            if (GetPermanentFilterCountUnsafe() > 0)
             {
-                ServerIp = string.Empty,
-                Persistent = true,
-                PermanentStateAfterReboot = true,
-            };
-            LeakProtectionEnabled = true;
+                _lastParams = new()
+                {
+                    ServerIp = string.Empty,
+                    Persistent = true,
+                    PermanentStateAfterReboot = true,
+                };
+                LeakProtectionEnabled = true;
 
-            _logger.Info<FirewallLog>("Detected permanent filters. Trying to recreate process permit filters.");
+                _logger.Info<FirewallLog>("Detected permanent filters. Trying to recreate process permit filters.");
 
-            //In case the app was launched after update,
-            //we need to recreate permit from process filters since paths have changed due to version folder.
-            _ipFilter.PermanentSublayer.DestroyFiltersByName(PERMIT_APP_FILTER_NAME);
-            PermitFromProcesses(4, _lastParams);
+                //In case the app was launched after update,
+                //we need to recreate permit from process filters since paths have changed due to version folder.
+                _ipFilter.PermanentSublayer.DestroyFiltersByName(PERMIT_APP_FILTER_NAME);
+                PermitFromProcesses(4, _lastParams);
+            }
         }
     }
 
@@ -108,9 +145,25 @@ internal class Firewall : IFirewall, IStartable
             }
 
             _calloutDriver.Start();
-            PermitServerAddress(firewallParams);
-            ApplyFilters(firewallParams);
-            SetLastParams(firewallParams);
+            try
+            {
+                PermitServerAddress(firewallParams);
+            }
+            catch (NetworkFilterException ex)
+            {
+                _logger.Error<FirewallLog>("An error occurred when permitting the VPN server address.", ex);
+                ClearServerPermitFilters();
+                return;
+            }
+
+            if (ApplyFilters(firewallParams))
+            {
+                SetLastParams(firewallParams);
+            }
+            else
+            {
+                ClearServerPermitFilters();
+            }
         }
     }
 
@@ -142,8 +195,12 @@ internal class Firewall : IFirewall, IStartable
         }
     }
 
-    private void ApplyFilters(FirewallParams firewallParams)
+    private bool ApplyFilters(FirewallParams firewallParams)
     {
+        int initialItemCount = _firewallItems.Count;
+        bool initialDnsCalloutAdded = _dnsCalloutFiltersAdded;
+        bool initialNrptCreated = _isNrptRuleCreated;
+
         try
         {
             _logger.Info<FirewallLog>("Blocking internet");
@@ -159,10 +216,55 @@ internal class Firewall : IFirewall, IStartable
             LeakProtectionEnabled = true;
 
             _logger.Info<FirewallLog>("Internet blocked");
+            return true;
         }
         catch (NetworkFilterException ex)
         {
             _logger.Error<FirewallLog>("An error occurred when applying the network filters.", ex);
+            RollbackPartialFilters(initialItemCount, firewallParams.SessionType);
+            _dnsCalloutFiltersAdded = initialDnsCalloutAdded;
+            if (!initialNrptCreated && _isNrptRuleCreated)
+            {
+                _nrptWrapper.DeleteRule();
+                _isNrptRuleCreated = false;
+            }
+
+            return false;
+        }
+    }
+
+    private void RollbackPartialFilters(int initialItemCount, SessionType sessionType)
+    {
+        if (_firewallItems.Count <= initialItemCount)
+        {
+            return;
+        }
+
+        List<FirewallItem> partialItems = _firewallItems.Skip(initialItemCount).ToList();
+        _firewallItems.RemoveRange(initialItemCount, partialItems.Count);
+
+        try
+        {
+            List<Guid> partialDnsFilters = partialItems
+                .Where(item => item.ItemType == FirewallItemType.DnsFilter)
+                .Select(item => item.Guid)
+                .ToList();
+            List<Guid> partialDnsCalloutFilters = partialItems
+                .Where(item => item.ItemType == FirewallItemType.DnsCalloutFilter)
+                .Select(item => item.Guid)
+                .ToList();
+            List<Guid> otherPartialFilters = partialItems
+                .Where(item => item.ItemType is not (FirewallItemType.DnsFilter or FirewallItemType.DnsCalloutFilter))
+                .Select(item => item.Guid)
+                .ToList();
+
+            DeleteIpFilters(partialDnsFilters, SessionType.Dynamic);
+            DeleteIpFilters(partialDnsCalloutFilters, SessionType.Dynamic);
+            DeleteIpFilters(otherPartialFilters, sessionType);
+        }
+        catch (NetworkFilterException ex)
+        {
+            _logger.Error<FirewallLog>("An error occurred when rolling back partially applied network filters.", ex);
         }
     }
 
@@ -170,116 +272,223 @@ internal class Firewall : IFirewall, IStartable
     {
         if (_lastParams.PermanentStateAfterReboot)
         {
-            HandlePermanentStateAfterReboot(firewallParams);
-            SetLastParams(firewallParams);
+            if (HandlePermanentStateAfterReboot(firewallParams))
+            {
+                SetLastParams(firewallParams);
+            }
+
             return;
         }
 
         if (firewallParams.SessionType != _lastParams.SessionType)
         {
-            List<Guid> previousFilters = GetFirewallGuidsByTypes(FirewallItemType.VariableFilter, FirewallItemType.LocalNetworkFilter);
-            List<Guid> previousInterfaceFilters = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
-
-            ApplyFilters(firewallParams);
-
-            RemoveItems(previousFilters, _lastParams.SessionType);
-            RemoveItems(previousInterfaceFilters, _lastParams.SessionType);
+            ApplySessionTypeChange(firewallParams);
+            return;
         }
 
-        if (_lastParams.SessionType == SessionType.Permanent &&
-            firewallParams.SessionType == SessionType.Dynamic)
+        try
         {
-            // When downgrading from persistent (advanced kill switch) to dynamic filters, wipe any
-            // leftover permanent rules that might have been created in a previous session and are
-            // not tracked in-memory (e.g., after an app restart).
-            _ipFilter.PermanentSublayer.DestroyAllFilters();
-        }
-
-        if (firewallParams.AddInterfaceFilters && firewallParams.InterfaceIndex != _lastParams.InterfaceIndex)
-        {
-            List<Guid> previousGuids = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
-            PermitFromNetworkInterface(4, firewallParams);
-            RemoveItems(previousGuids, _lastParams.SessionType);
-        }
-
-        bool wasDnsBlockModeRecreated = false;
-        if (firewallParams.DnsBlockMode != _lastParams.DnsBlockMode ||
-            firewallParams.ForceRecreateDnsBlock ||
-            IsDnsCalloutFilterMissingOrOutdated(firewallParams))
-        {
-            List<Guid> previousGuids = GetFirewallGuidsByTypes(FirewallItemType.DnsCalloutFilter, FirewallItemType.DnsFilter);
-            _dnsCalloutFiltersAdded = false;
-            _nrptWrapper.DeleteRule();
-            _isNrptRuleCreated = false;
-            CreateDnsBlock(firewallParams);
-            RemoveItems(previousGuids, _lastParams.SessionType);
-            wasDnsBlockModeRecreated = true;
-        }
-
-        if (firewallParams.DnsLeakOnly != _lastParams.DnsLeakOnly)
-        {
-            if (firewallParams.DnsLeakOnly)
+            if (!firewallParams.AddInterfaceFilters)
             {
-                List<Guid> blockOutsideOpenVpnGuids = [];
-                List<Guid> baseLeakProtectionGuids = [];
-                List<Guid> permanentFilters = [];
+                List<Guid> previousInterfaceGuids = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
+                RemoveItems(previousInterfaceGuids, _lastParams.SessionType);
+                RemoveDnsCalloutFilters();
+            }
+            else if (firewallParams.InterfaceIndex != _lastParams.InterfaceIndex)
+            {
+                List<Guid> previousGuids = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
+                PermitFromNetworkInterface(4, firewallParams);
+                RemoveItems(previousGuids, _lastParams.SessionType);
+            }
 
-                // When the service starts with advanced kill switch enabled,
-                // we don't have in-memory guids for existing permanent filters,
-                // so we need to collect them directly from WFP
-                if (_lastParams.SessionType == SessionType.Permanent)
+            bool wasDnsBlockModeRecreated = false;
+            if (firewallParams.DnsBlockMode != _lastParams.DnsBlockMode ||
+                firewallParams.ForceRecreateDnsBlock ||
+                IsDnsCalloutFilterMissingOrOutdated(firewallParams))
+            {
+                List<Guid> previousDnsFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsFilter);
+                List<Guid> previousDnsCalloutFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsCalloutFilter);
+                _dnsCalloutFiltersAdded = false;
+                if (firewallParams.DnsBlockMode != DnsBlockMode.Nrpt && _isNrptRuleCreated)
                 {
-                    permanentFilters = _ipFilter.PermanentSublayer.GetFilters();
+                    _nrptWrapper.DeleteRule();
+                    _isNrptRuleCreated = false;
+                }
+
+                CreateDnsBlock(firewallParams);
+                RemoveItems(previousDnsFilters, SessionType.Dynamic);
+                RemoveItems(previousDnsCalloutFilters, SessionType.Dynamic);
+                wasDnsBlockModeRecreated = true;
+            }
+
+            if (firewallParams.DnsLeakOnly != _lastParams.DnsLeakOnly)
+            {
+                if (firewallParams.DnsLeakOnly)
+                {
+                    List<Guid> blockOutsideOpenVpnGuids = [];
+                    List<Guid> baseLeakProtectionGuids = [];
+                    List<Guid> permanentFilters = [];
+
+                    // When the service starts with persistent kill switch enabled,
+                    // we don't have in-memory guids for existing permanent filters,
+                    // so we need to collect them directly from WFP
+                    if (_lastParams.SessionType == SessionType.Permanent)
+                    {
+                        permanentFilters = _ipFilter.PermanentSublayer.GetFilters();
+                    }
+                    else
+                    {
+                        blockOutsideOpenVpnGuids = GetFirewallGuidsByTypes(FirewallItemType.BlockOutsideOpenVpnFilter);
+                        baseLeakProtectionGuids = GetFirewallGuidsByTypes(
+                            FirewallItemType.VariableFilter,
+                            FirewallItemType.LocalNetworkFilter);
+                    }
+
+                    EnableDnsLeakProtection(firewallParams);
+
+                    // Always drop the OpenVPN server block before tearing down the process permits
+                    // to avoid a window where Proton processes are still blocked but no longer whitelisted.
+                    RemoveItems(blockOutsideOpenVpnGuids, _lastParams.SessionType);
+                    RemoveItems(baseLeakProtectionGuids, _lastParams.SessionType);
+
+                    if (permanentFilters.Count > 0)
+                    {
+                        RemoveItems(permanentFilters, _lastParams.SessionType);
+                        PermitFromNetworkInterface(4, firewallParams);
+                    }
                 }
                 else
                 {
-                    blockOutsideOpenVpnGuids = GetFirewallGuidsByTypes(FirewallItemType.BlockOutsideOpenVpnFilter);
-                    baseLeakProtectionGuids = GetFirewallGuidsByTypes(
-                        FirewallItemType.VariableFilter,
-                        FirewallItemType.LocalNetworkFilter);
+                    EnableBaseLeakProtection(firewallParams);
                 }
+            }
 
-                EnableDnsLeakProtection(firewallParams);
-
-                // Always drop the OpenVPN server block before tearing down the process permits
-                // to avoid a window where Proton processes are still blocked but no longer whitelisted.
-                RemoveItems(blockOutsideOpenVpnGuids, _lastParams.SessionType);
-                RemoveItems(baseLeakProtectionGuids, _lastParams.SessionType);
-
-                if (permanentFilters.Count > 0)
+            if (firewallParams.IsLocalAreaNetworkAccessEnabled != _lastParams.IsLocalAreaNetworkAccessEnabled)
+            {
+                if (firewallParams.IsLocalAreaNetworkAccessEnabled)
                 {
-                    RemoveItems(permanentFilters, _lastParams.SessionType);
-                    PermitFromNetworkInterface(4, firewallParams);
+                    PermitPrivateNetwork(LOCAL_TRAFFIC_WEIGHT, firewallParams);
+                }
+                else
+                {
+                    RemoveItems(GetFirewallGuidsByTypes(FirewallItemType.LocalNetworkFilter), _lastParams.SessionType);
                 }
             }
-            else
-            {
-                EnableBaseLeakProtection(firewallParams);
-            }
-        }
 
-        if (firewallParams.IsLocalAreaNetworkAccessEnabled != _lastParams.IsLocalAreaNetworkAccessEnabled)
-        {
-            if (firewallParams.IsLocalAreaNetworkAccessEnabled)
+            if (string.IsNullOrEmpty(firewallParams.ServerIp))
             {
-                PermitPrivateNetwork(LOCAL_TRAFFIC_WEIGHT, firewallParams);
+                RemoveItems(GetFirewallGuidsByTypes(FirewallItemType.BlockOutsideOpenVpnFilter), _lastParams.SessionType);
+                ClearServerPermitFilters();
             }
             else
             {
-                RemoveItems(GetFirewallGuidsByTypes(FirewallItemType.LocalNetworkFilter), _lastParams.SessionType);
+                PermitServerAddress(firewallParams);
+                BlockOutsideOpenVpnTraffic(firewallParams);
             }
+
+            // DNS block mode changed but couldn't be applied because the interface was not known, save it as unchanged
+            if (!wasDnsBlockModeRecreated && firewallParams.DnsBlockMode != _lastParams.DnsBlockMode)
+            {
+                firewallParams.DnsBlockMode = _lastParams.DnsBlockMode;
+            }
+
+            SetLastParams(firewallParams);
         }
-
-        PermitServerAddress(firewallParams);
-        BlockOutsideOpenVpnTraffic(firewallParams);
-
-        // DNS block mode changed but couldn't be applied because the interface was not known, save it as unchanged
-        if (!wasDnsBlockModeRecreated && firewallParams.DnsBlockMode != _lastParams.DnsBlockMode)
+        catch (NetworkFilterException ex)
         {
-            firewallParams.DnsBlockMode = _lastParams.DnsBlockMode;
+            _logger.Error<FirewallLog>("An error occurred when updating the network filters.", ex);
+        }
+    }
+
+    private void ApplySessionTypeChange(FirewallParams firewallParams)
+    {
+        SessionType previousSessionType = _lastParams.SessionType;
+        List<Guid> previousFilters = GetFirewallGuidsByTypes(
+            FirewallItemType.VariableFilter,
+            FirewallItemType.LocalNetworkFilter,
+            FirewallItemType.BlockOutsideOpenVpnFilter);
+        List<Guid> previousInterfaceFilters = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
+        List<Guid> previousDnsFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsFilter);
+        List<Guid> previousDnsCalloutFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsCalloutFilter);
+        List<ServerAddressFilterCollection> previousServerCollections = _serverAddressFilterCollection
+            .Where(c => c.SessionType == previousSessionType)
+            .ToList();
+        List<Guid> previousPermanentFilters = previousSessionType == SessionType.Permanent
+            ? _ipFilter.PermanentSublayer.GetFilters()
+            : [];
+
+        bool previousDnsCalloutFiltersAdded = _dnsCalloutFiltersAdded;
+        _dnsCalloutFiltersAdded = false;
+
+        if (!ApplyFilters(firewallParams))
+        {
+            _dnsCalloutFiltersAdded = previousDnsCalloutFiltersAdded;
+            return;
         }
 
-        SetLastParams(firewallParams);
+        try
+        {
+            if (string.IsNullOrEmpty(firewallParams.ServerIp))
+            {
+                ClearServerPermitFilters();
+            }
+            else
+            {
+                PermitServerAddress(firewallParams);
+            }
+
+            RemoveItems(previousDnsFilters, SessionType.Dynamic);
+            RemoveItems(previousDnsCalloutFilters, SessionType.Dynamic);
+            RemoveItems(previousFilters, previousSessionType);
+            RemoveItems(previousInterfaceFilters, previousSessionType);
+
+            foreach (ServerAddressFilterCollection serverCollection in previousServerCollections)
+            {
+                if (_serverAddressFilterCollection.Contains(serverCollection))
+                {
+                    DeleteIpFilters(serverCollection.Filters, previousSessionType);
+                    _serverAddressFilterCollection.Remove(serverCollection);
+                }
+            }
+
+            if (previousSessionType == SessionType.Permanent && firewallParams.SessionType == SessionType.Dynamic)
+            {
+                // Delete any leftover permanent rules snapshotted before the new dynamic filters were applied.
+                DeleteIpFilters(previousPermanentFilters, SessionType.Permanent);
+            }
+
+            SetLastParams(firewallParams);
+        }
+        catch (NetworkFilterException ex)
+        {
+            _logger.Error<FirewallLog>("An error occurred when completing session type transition for network filters.", ex);
+        }
+    }
+
+    private void RemoveDnsCalloutFilters()
+    {
+        List<Guid> dnsFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsFilter);
+        List<Guid> dnsCalloutFilters = GetFirewallGuidsByTypes(FirewallItemType.DnsCalloutFilter);
+
+        if (dnsFilters.Count == 0 && dnsCalloutFilters.Count == 0 && !_dnsCalloutFiltersAdded)
+        {
+            return;
+        }
+
+        // Always remove the UDP 53 HardPermit filter BEFORE tearing down the callout filter
+        // so there is never an open DNS permit window without the callout inspecting packets.
+        RemoveItems(dnsFilters, SessionType.Dynamic);
+        RemoveItems(dnsCalloutFilters, SessionType.Dynamic);
+        _dnsCalloutFiltersAdded = false;
+    }
+
+    private void ClearServerPermitFilters()
+    {
+        foreach (ServerAddressFilterCollection collection in _serverAddressFilterCollection.ToList())
+        {
+            DeleteIpFilters(collection.Filters, collection.SessionType);
+            _serverAddressFilterCollection.Remove(collection);
+        }
     }
 
     private bool IsDnsCalloutFilterMissingOrOutdated(FirewallParams firewallParams)
@@ -293,24 +502,54 @@ internal class Firewall : IFirewall, IStartable
     {
         //This is needed due to WireGuard, because we don't know the interface index in advance.
         uint interfaceIndex = 0;
-        if (_lastParams.InterfaceIndex > 0 && firewallParams.InterfaceIndex == 0)
+        if (firewallParams.AddInterfaceFilters && _lastParams.InterfaceIndex > 0 && firewallParams.InterfaceIndex == 0)
         {
             interfaceIndex = _lastParams.InterfaceIndex;
         }
 
         _lastParams = firewallParams;
+        _lastParams.PermanentStateAfterReboot = false;
         if (interfaceIndex > 0)
         {
             _lastParams.InterfaceIndex = interfaceIndex;
         }
     }
 
-    private void HandlePermanentStateAfterReboot(FirewallParams firewallParams)
+    private bool HandlePermanentStateAfterReboot(FirewallParams firewallParams)
     {
+        List<Guid> previousPermanentFilters = _ipFilter.PermanentSublayer.GetFilters();
+        List<Guid> previousDynamicFilters = _ipFilter.DynamicSublayer.GetFilters();
+        bool previousDnsCalloutFiltersAdded = _dnsCalloutFiltersAdded;
+
         _calloutDriver.Start();
-        CreateDnsBlock(firewallParams);
-        PermitFromNetworkInterface(4, firewallParams);
-        PermitServerAddress(firewallParams);
+        _dnsCalloutFiltersAdded = false;
+
+        if (!ApplyFilters(firewallParams))
+        {
+            _dnsCalloutFiltersAdded = previousDnsCalloutFiltersAdded;
+            return false;
+        }
+
+        try
+        {
+            if (string.IsNullOrEmpty(firewallParams.ServerIp))
+            {
+                ClearServerPermitFilters();
+            }
+            else
+            {
+                PermitServerAddress(firewallParams);
+            }
+
+            RemoveItems(previousPermanentFilters, SessionType.Permanent);
+            RemoveItems(previousDynamicFilters, SessionType.Dynamic);
+            return true;
+        }
+        catch (NetworkFilterException ex)
+        {
+            _logger.Error<FirewallLog>("An error occurred when reconciling permanent filters after reboot.", ex);
+            return false;
+        }
     }
 
     private void RemoveItems(List<Guid> guids, SessionType sessionType)

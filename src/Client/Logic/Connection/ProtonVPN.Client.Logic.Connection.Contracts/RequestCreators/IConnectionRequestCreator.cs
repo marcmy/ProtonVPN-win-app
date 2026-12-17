@@ -17,6 +17,7 @@
  * along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
 
@@ -25,4 +26,5 @@ namespace ProtonVPN.Client.Logic.Connection.Contracts.RequestCreators;
 public interface IConnectionRequestCreator
 {
     Task<ConnectionRequestIpcEntity> CreateAsync(IConnectionIntent connectionIntent);
+    Task<ConnectionRequestIpcEntity> CreateAsync(IConnectionIntent connectionIntent, ConnectionReconnectPreference? reconnectPreference);
 }

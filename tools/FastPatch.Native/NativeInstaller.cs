@@ -130,6 +130,24 @@ internal static class NativeInstaller
         using var services = new VpnServices(versionRoot);
         restartClient |= VpnProcesses.IsClientRunning(versionRoot);
         var running = services.Running();
+
+        var maintenanceCoordinator = new MaintenanceCoordinator(new WindowsMaintenanceTransport(services), new WfpVerifier());
+        MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running);
+        Console.WriteLine(maintenance.StatusSummary);
+        if (maintenance.ShouldAbort)
+        {
+            Console.Error.WriteLine(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
+            return 1;
+        }
+
+        if (maintenance.TunnelWasTornDownForMaintenance)
+        {
+            // Avoid restarting an orphaned WireGuard tunnel service before the client reconnects cleanly.
+            running = running
+                .Where(name => !name.Equals(VpnServices.WireGuard, StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+        }
+
         var tx = NativeTransaction.Begin(root, state, payload.Version, running, restartClient);
         try
         {

@@ -32,4 +32,6 @@ public interface IMainWindowActivator : IWindowActivator
     Window? Window { get; }
 
     void SetWindowMovable(bool isMovable);
+
+    void MarkMaintenanceExit();
 }

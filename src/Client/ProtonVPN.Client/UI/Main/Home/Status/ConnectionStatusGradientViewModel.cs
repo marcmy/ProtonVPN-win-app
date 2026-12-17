@@ -42,7 +42,7 @@ public class ConnectionStatusGradientViewModel : ActivatableViewModelBase,
 
     public bool IsDisconnected => _connectionManager.IsDisconnected;
 
-    public bool IsInternetUnavailable => IsDisconnected && _settings.IsAdvancedKillSwitchActive();
+    public bool IsInternetUnavailable => IsDisconnected && (_settings.IsAdvancedKillSwitchActive() || _connectionManager.IsNetworkBlocked);
 
     public bool IsTwoFactorRequired => _connectionManager.IsTwoFactorError;
 

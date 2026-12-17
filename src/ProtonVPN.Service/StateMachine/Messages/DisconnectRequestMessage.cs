@@ -21,4 +21,6 @@ using ProtonVPN.Common.Core.Networking;
 
 namespace ProtonVPN.Service.StateMachine.Messages;
 
-internal sealed record DisconnectRequestMessage(VpnError Error) : IStateMachineMessage;
+internal sealed record DisconnectRequestMessage(
+    VpnError Error,
+    DisconnectionIntent Intent = DisconnectionIntent.Unexpected) : IStateMachineMessage;
