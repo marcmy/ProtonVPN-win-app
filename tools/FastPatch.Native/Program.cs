@@ -31,6 +31,27 @@ internal static class Program
             if (args is ["--install"]) return NativeInstaller.Run(worker: false, interactive: false);
             if (args is ["--install-worker"]) return NativeInstaller.Run(worker: true, interactive: false);
             if (args is ["--install-worker-interactive"]) return NativeInstaller.Run(worker: true, interactive: true);
+            if (args is ["--install-worker-relay", var pipeName, var parentPid])
+            {
+                if (!ProtectedPaths.Elevated()) throw new UnauthorizedAccessException("The installer worker requires elevation.");
+                using var relay = ProgressRelay.Connect(pipeName, parentPid);
+                var oldOut = Console.Out;
+                var oldError = Console.Error;
+                try
+                {
+                    Console.SetOut(relay);
+                    Console.SetError(Console.Out);
+                    try { return NativeInstaller.Run(worker: true); }
+                    catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); return 1; }
+                }
+                finally { Console.SetOut(oldOut); Console.SetError(oldError); }
+            }
+            if (args is ["--self-test-progress-worker", var testPipe, var testPid])
+            {
+                using var relay = ProgressRelay.Connect(testPipe, testPid);
+                relay.WriteLine("FastPatch progress test");
+                return 0;
+            }
             if (args is ["--check-install"])
             {
                 ProtectedPaths.CheckInstall(ProtectedPaths.InstallRoot);

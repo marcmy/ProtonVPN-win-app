@@ -6,8 +6,7 @@ namespace ProtonVPN.FastPatch.Native;
 
 internal static class NativeInstaller
 {
-    private const string WorkerArgument = "--install-worker";
-    private const string InteractiveWorkerArgument = "--install-worker-interactive";
+
     private const string MutexName = @"Global\ProtonVPNCustomPatchInstaller";
 
     public static int Run(bool worker, bool interactive = false)
@@ -29,12 +28,22 @@ internal static class NativeInstaller
             ProtectedPaths.CheckSingleLink(pin.SafeFileHandle, executable);
             string canonicalExecutable = NormalizeLocalCanonicalExecutablePath(ProtectedPaths.GetFinalPath(pin.SafeFileHandle));
             Paths.CheckAncestors(canonicalExecutable);
-            string workerArg = interactive ? InteractiveWorkerArgument : WorkerArgument;
+            using var relay = new ProgressRelay();
+            string workerArg = $"--install-worker-relay {relay.Name} {Environment.ProcessId}";
             using var process = Process.Start(new ProcessStartInfo(canonicalExecutable, workerArg)
             {
-                UseShellExecute = true, Verb = "runas", WorkingDirectory = ProtectedPaths.ProgramFiles
+                UseShellExecute = true, Verb = "runas", WorkingDirectory = ProtectedPaths.ProgramFiles,
+                WindowStyle = ProcessWindowStyle.Hidden
             }) ?? throw new IOException("Could not start elevated installer.");
+            using var relayDeadline = new CancellationTokenSource();
+            Task receive = Task.Run(() => relay.ReceiveAsync(process.Id, Console.Out, relayDeadline.Token));
             process.WaitForExit();
+            relayDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            try { receive.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult(); }
+            catch (Exception)
+            {
+                Console.Error.WriteLine("Live progress unavailable or incomplete; consult the protected installation log if needed.");
+            }
             int code = process.ExitCode;
             if (code is 10 or 11)
             {
