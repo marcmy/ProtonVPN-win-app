@@ -37,7 +37,7 @@ internal sealed partial class VpnConnectionStateMachine
         _machine.Configure(State.Disconnected)
             .Permit(Trigger.ConnectRequested, State.AvailabilityCheck)
             .PermitReentry(Trigger.DisconnectedReported)
-            .Ignore(Trigger.DisconnectRequested);
+            .PermitReentry(Trigger.DisconnectRequested);
 
         _machine.Configure(State.AvailabilityCheck)
             .OnEntryFromAsync(_connectTrigger, StartAvailabilityCheckAsync)

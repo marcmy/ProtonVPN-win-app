@@ -20,10 +20,12 @@
 using System.Threading.Tasks;
 using ProtonVPN.Common.Core.Extensions;
 using ProtonVPN.Common.Core.Networking;
+using ProtonVPN.Common.Legacy.KillSwitch;
 using ProtonVPN.Logging.Contracts;
 using ProtonVPN.Logging.Contracts.Events.ConnectLogs;
 using ProtonVPN.Service.KillSwitch;
 using ProtonVPN.Service.PortMapping;
+using ProtonVPN.Service.Settings;
 using ProtonVPN.Service.SplitTunneling;
 using ProtonVPN.Service.Vpn;
 using ProtonVPN.Vpn.PortMapping;
@@ -38,9 +40,12 @@ internal sealed class VpnStateSideEffects : IVpnStateSideEffects
     private readonly IIPv6Manager _ipv6Manager;
     private readonly IPortMappingProtocolClient _portMappingProtocolClient;
     private readonly PortForwardingForAppsRouteShim _portForwardingForAppsRouteShim;
+    private readonly IServiceSettings _serviceSettings;
 
     private VpnStatus? _vpnStatus;
     private State? _state;
+    private VpnError? _vpnError;
+    private DisconnectionIntent? _disconnectionIntent;
 
     public VpnStateSideEffects(
         ILogger logger,
@@ -48,7 +53,8 @@ internal sealed class VpnStateSideEffects : IVpnStateSideEffects
         ISplitTunnel splitTunnel,
         IIPv6Manager ipv6Manager,
         IPortMappingProtocolClient portMappingProtocolClient,
-        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim)
+        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim,
+        IServiceSettings serviceSettings)
     {
         _logger = logger;
         _killSwitch = killSwitch;
@@ -56,6 +62,23 @@ internal sealed class VpnStateSideEffects : IVpnStateSideEffects
         _ipv6Manager = ipv6Manager;
         _portMappingProtocolClient = portMappingProtocolClient;
         _portForwardingForAppsRouteShim = portForwardingForAppsRouteShim;
+        _serviceSettings = serviceSettings;
+    }
+
+    public bool IsKillSwitchArmed =>
+        _killSwitch.IsStandardKillSwitchArmed ||
+        (_serviceSettings.KillSwitchMode == KillSwitchMode.Hard && _killSwitch.VerifyPersistentProtectionActive());
+
+    public KillSwitchMode KillSwitchMode => _serviceSettings.KillSwitchMode;
+
+    public bool PrepareForShutdown(VpnState currentState, DisconnectionIntent intent)
+    {
+        return _killSwitch.EnsurePersistentProtectionForShutdown(currentState, intent);
+    }
+
+    public bool VerifyPersistentProtectionActive()
+    {
+        return _killSwitch.VerifyPersistentProtectionActive();
     }
 
     public async Task ApplyAsync(VpnState state, State stateMachineState)
@@ -63,13 +86,22 @@ internal sealed class VpnStateSideEffects : IVpnStateSideEffects
         _portForwardingForAppsRouteShim.SetVpnState(state);
         HandlePortForwarding(state);
 
-        if (_vpnStatus == state.Status && _state == stateMachineState)
+        bool isRepeatedState = _vpnStatus == state.Status &&
+            _state == stateMachineState &&
+            _vpnError == state.Error &&
+            _disconnectionIntent == state.DisconnectionIntent;
+
+        // Never suppress an explicit UserRequested disconnect in Disconnected state,
+        // because an armed Standard Kill Switch must be released when the user clicks Disconnect or Exit.
+        if (isRepeatedState && state.DisconnectionIntent != DisconnectionIntent.UserRequested)
         {
             return;
         }
 
         _vpnStatus = state.Status;
         _state = stateMachineState;
+        _vpnError = state.Error;
+        _disconnectionIntent = state.DisconnectionIntent;
 
         switch (state.Status)
         {

@@ -28,5 +28,9 @@ namespace ProtonVPN.Service.Firewall
         bool LeakProtectionEnabled { get; }
 
         bool? IsLocalAreaNetworkAccessEnabled { get; }
+
+        bool VerifyPersistentLeakProtectionActive();
+
+        uint GetPermanentFilterCount();
     }
 }

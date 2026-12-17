@@ -55,6 +55,9 @@ public class ApplicationStoppedMessageHandler : IHandler,
         }
 
         _clientControllerListener.Stop();
-        _serviceManager.Stop();
+        if (!message.IsMaintenanceExit)
+        {
+            _serviceManager.Stop();
+        }
     }
 }

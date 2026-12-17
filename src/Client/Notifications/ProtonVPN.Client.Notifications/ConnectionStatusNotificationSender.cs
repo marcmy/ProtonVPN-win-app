@@ -132,7 +132,7 @@ public class ConnectionStatusNotificationSender : NotificationSenderBase, IConne
                 description = _localizer.GetFormat("SystemNotification_ConnectedTo", locationDetails);
             }
         }
-        else if (connectionStatus == ConnectionStatus.Disconnected && _settings.IsAdvancedKillSwitchActive())
+        else if (connectionStatus == ConnectionStatus.Disconnected && (_settings.IsAdvancedKillSwitchActive() || _connectionManager.IsNetworkBlocked))
         {
             notification.AddAppLogoOverride(new Uri(Path.Combine(_configuration.AssetsFolder, "Illustrations", "kill-switch-protected.png")));
             description = _localizer.Get("Notifications_KillSwitch_Description");

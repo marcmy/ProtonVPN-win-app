@@ -33,6 +33,9 @@ public class DisconnectionRequestIpcEntity : IRetryableEntity
     [DataMember(Order = 3, IsRequired = true)]
     public VpnErrorTypeIpcEntity ErrorType { get; set; }
 
+    [DataMember(Order = 4)]
+    public DisconnectionIntentIpcEntity Intent { get; set; }
+
     public DisconnectionRequestIpcEntity()
     {
         Settings = new();

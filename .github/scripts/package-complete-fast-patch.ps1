@@ -43,6 +43,8 @@ param(
     [ValidateNotNullOrEmpty()]
     [string] $InstallerDirectory = 'artifacts/Installer',
 
+    [string] $InstallerFileName = '',
+
     [ValidateNotNullOrEmpty()]
     [string] $BasePackagerPath = (Join-Path $PSScriptRoot 'package-patch-artifacts.ps1'),
 
@@ -342,8 +344,17 @@ Write-Host "Complete FastPatch schema v2 manifest contains $($manifestFiles.Coun
 Write-Host "Launcher included: $launcherIncluded"
 Write-Host "Runtime dependency files: $(@($runtimeMetadata.files).Count)"
 
-$installerName = "ProtonVPN-Custom-Patch-$TargetVersion.exe"
+$installerName = if ([string]::IsNullOrWhiteSpace($InstallerFileName)) {
+    "ProtonVPN-Custom-Patch-$TargetVersion.exe"
+} else {
+    $InstallerFileName.Trim()
+}
+if ([System.IO.Path]::GetFileName($installerName) -ne $installerName -or
+    -not [System.IO.Path]::GetExtension($installerName).Equals('.exe', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "InstallerFileName must be a simple .exe filename: $installerName"
+}
 $installerPath = Join-Path $installerDir $installerName
+Remove-Item -LiteralPath (Join-Path $installerDir "ProtonVPN-Custom-Patch-$TargetVersion.exe") -Force -ErrorAction SilentlyContinue
 Remove-Item -LiteralPath $installerPath -Force -ErrorAction SilentlyContinue
 
 & $builder `

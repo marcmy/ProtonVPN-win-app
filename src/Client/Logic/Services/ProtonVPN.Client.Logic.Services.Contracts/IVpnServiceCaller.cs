@@ -28,6 +28,9 @@ public interface IVpnServiceCaller
 {
     Task ConnectAsync(ConnectionRequestIpcEntity connectionRequest);
     Task DisconnectAsync(DisconnectionRequestIpcEntity connectionRequest);
+    Task<Result<MaintenanceShutdownResponseIpcEntity>> PrepareMaintenanceShutdownAsync(
+        MaintenanceShutdownRequestIpcEntity request,
+        CancellationToken cancellationToken = default);
 
     Task<Result<NetworkTrafficIpcEntity>> GetNetworkTrafficAsync();
     Task<Result<ServerHealthProbeResultIpcEntity>> ProbeServerHealthAsync(

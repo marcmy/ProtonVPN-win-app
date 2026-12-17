@@ -28,6 +28,7 @@ using ProtonVPN.Client.Logic.Servers.Cache;
 using ProtonVPN.Client.Logic.Servers.Contracts.Messages;
 using ProtonVPN.Client.Logic.Users.Contracts.Messages;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Client.Settings.Contracts.Enums;
 using ProtonVPN.Client.Settings.Contracts.Models;
 using ProtonVPN.Client.UI.Main;
@@ -105,7 +106,7 @@ public class NoServersHandler : IHandler,
         {
             _logger.Info<ConnectionLog>("Disconnecting from VPN due to no servers available.");
 
-            await _connectionManager.DisconnectAsync(VpnTriggerDimension.Auto);
+            await _connectionManager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected);
         }
 
         await _mainWindowViewNavigator.NavigateToNoServersViewAsync();

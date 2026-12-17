@@ -76,7 +76,9 @@ internal class ServiceModule : Module
         vpnModule.Load(builder);
 
         builder.Register(_ => new SerialTaskQueue()).As<ITaskQueue>().SingleInstance();
+        builder.RegisterType<KillSwitch.KillSwitchStateStorage>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<KillSwitch.KillSwitch>().AsImplementedInterfaces().SingleInstance();
+        builder.RegisterType<MaintenanceShutdownCoordinator>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<VpnService>().SingleInstance();
         builder.RegisterType<ServiceSettings>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<Ipv6>().AsImplementedInterfaces().SingleInstance();

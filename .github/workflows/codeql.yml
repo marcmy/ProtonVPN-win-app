@@ -101,7 +101,7 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.mode }}
           queries: security-extended
-      - name: Restore and compile both Windows app processes for CodeQL
+      - name: Restore and compile Windows app and Native FastPatch projects for CodeQL
         if: matrix.language == 'csharp'
         shell: pwsh
         run: |
@@ -109,7 +109,8 @@ jobs:
           $projects = @(
             'src/Client/ProtonVPN.Client/ProtonVPN.Client.csproj',
             'src/ProtonVPN.Service/ProtonVPN.Service.csproj',
-            'src/ProtonVPN.Launcher/ProtonVPN.Launcher.csproj'
+            'src/ProtonVPN.Launcher/ProtonVPN.Launcher.csproj',
+            'tools/FastPatch.Native/FastPatch.Native.csproj'
           )
           foreach ($project in $projects) {
             & dotnet restore $project --runtime win-x64 -p:Platform=x64 --disable-parallel -m:1

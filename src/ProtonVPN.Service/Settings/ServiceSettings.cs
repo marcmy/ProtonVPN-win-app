@@ -27,6 +27,7 @@ using ProtonVPN.Common.Legacy.KillSwitch;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Settings;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
 using ProtonVPN.Service.Firewall;
+using ProtonVPN.Service.KillSwitch;
 
 namespace ProtonVPN.Service.Settings;
 
@@ -34,15 +35,17 @@ public class ServiceSettings : IServiceSettings
 {
     private readonly ISettingsFileStorage _storage;
 
-    private readonly IpFilter _ipFilter;
+    private readonly IIpFilter _ipFilter;
+    private readonly IKillSwitchStateStorage? _killSwitchStateStorage;
     private MainSettingsIpcEntity? _settings;
 
     public event EventHandler<MainSettingsIpcEntity>? SettingsChanged;
 
-    public ServiceSettings(ISettingsFileStorage storage, IpFilter ipFilter)
+    public ServiceSettings(ISettingsFileStorage storage, IIpFilter ipFilter, IKillSwitchStateStorage? killSwitchStateStorage = null)
     {
         _storage = storage;
         _ipFilter = ipFilter;
+        _killSwitchStateStorage = killSwitchStateStorage;
     }
 
     public KillSwitchMode KillSwitchMode
@@ -159,10 +162,22 @@ public class ServiceSettings : IServiceSettings
     {
         if (_settings == null)
         {
-            _settings = _storage.Get() ?? new MainSettingsIpcEntity();
-            if (_ipFilter.PermanentSublayer.GetFilterCount() > 0)
+            MainSettingsIpcEntity? stored = _storage.Get();
+            _settings = stored ?? new MainSettingsIpcEntity();
+            if (_settings.KillSwitchMode == KillSwitchModeIpcEntity.Off)
             {
-                _settings.KillSwitchMode = KillSwitchModeIpcEntity.Hard;
+                StandardKillSwitchState persistedStandardState = _killSwitchStateStorage?.Load() ?? StandardKillSwitchState.Disarmed;
+                if (stored is null && persistedStandardState == StandardKillSwitchState.Armed)
+                {
+                    // The independent armed marker survives loss of both settings and WFP filters.
+                    _settings.KillSwitchMode = KillSwitchModeIpcEntity.Soft;
+                }
+                else if (_ipFilter.PermanentSublayer.GetFilterCount() > 0)
+                {
+                    _settings.KillSwitchMode = persistedStandardState is StandardKillSwitchState.Armed or StandardKillSwitchState.Disarming
+                        ? KillSwitchModeIpcEntity.Soft
+                        : KillSwitchModeIpcEntity.Hard;
+                }
             }
         }
     }

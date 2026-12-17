@@ -67,6 +67,14 @@ public class ConnectionErrorHandler : IConnectionErrorHandler
 
     public async Task<ConnectionErrorHandlerResult> HandleAsync(VpnStateIpcEntity vpnState)
     {
+        if (vpnState.DisconnectionIntent == DisconnectionIntentIpcEntity.Maintenance ||
+            _connectionManager.IsMaintenanceShutdownInProgress)
+        {
+            _error = vpnState.Error;
+            _status = vpnState.Status;
+            return ConnectionErrorHandlerResult.NoAction;
+        }
+
         VpnError error = _entityMapper.Map<VpnErrorTypeIpcEntity, VpnError>(vpnState.Error);
 
         DeleteCertificateIfRequired(error, vpnState.ConnectionCertificatePem);

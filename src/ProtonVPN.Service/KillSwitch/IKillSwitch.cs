@@ -23,9 +23,13 @@ namespace ProtonVPN.Service.KillSwitch;
 
 public interface IKillSwitch
 {
+    bool IsStandardKillSwitchArmed { get; }
     void OnVpnConnected(VpnState state);
     void OnVpnConnecting(VpnState state);
     void OnVpnDisconnected(VpnState state);
     void AssigningIp(VpnState state);
     bool GetExpectedLeakProtectionStatus(VpnState state);
+    bool IsLeakProtectionActive(VpnState state);
+    bool EnsurePersistentProtectionForShutdown(VpnState state, DisconnectionIntent intent);
+    bool VerifyPersistentProtectionActive();
 }

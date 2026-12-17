@@ -54,6 +54,7 @@ public class MainWindowActivator : WindowActivatorBase<MainWindow>, IMainWindowA
     private SizeInt32? _lastKnownWindowSize;
     private PointInt32? _lastKnownWindowPosition;
     private bool _isWindowMovable = true;
+    private bool _isMaintenanceExit;
 
     private readonly IUserAuthenticator _userAuthenticator;
     private readonly IEventMessageSender _eventMessageSender;
@@ -263,7 +264,7 @@ public class MainWindowActivator : WindowActivatorBase<MainWindow>, IMainWindowA
 
         SaveWindowPosition();
 
-        _eventMessageSender.Send(new ApplicationStoppedMessage());
+        _eventMessageSender.Send(new ApplicationStoppedMessage { IsMaintenanceExit = _isMaintenanceExit });
     }
 
     protected override void OnWindowFocused()
@@ -271,6 +272,11 @@ public class MainWindowActivator : WindowActivatorBase<MainWindow>, IMainWindowA
         base.OnWindowFocused();
 
         _eventMessageSender.Send(new MainWindowFocusedMessage());
+    }
+
+    public void MarkMaintenanceExit()
+    {
+        _isMaintenanceExit = true;
     }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)

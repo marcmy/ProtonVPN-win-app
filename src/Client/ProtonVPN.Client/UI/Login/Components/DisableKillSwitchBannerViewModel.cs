@@ -91,7 +91,7 @@ public partial class DisableKillSwitchBannerViewModel : ViewModelBase,
     private void InvalidateKillSwitchNotification()
     {
         IsKillSwitchNotificationVisible = _loginViewNavigator.GetCurrentPageContext() is SignInPageViewModel or TwoFactorPageViewModel &&
-                                          _settings.IsAdvancedKillSwitchActive() &&
+                                          _settings.IsKillSwitchEnabled &&
                                           _connectionManager.IsNetworkBlocked &&
                                           _userAuthenticator.AuthenticationStatus == AuthenticationStatus.LoggedOut;
     }

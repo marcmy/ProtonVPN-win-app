@@ -36,7 +36,7 @@ public class KillSwitchIconViewModel : FeatureIconViewModelBase
 
     protected KillSwitchMode KillSwitchMode => Settings.KillSwitchMode;
 
-    public bool IsInternetUnavailable => ConnectionManager.IsDisconnected && Settings.IsAdvancedKillSwitchActive();
+    public bool IsInternetUnavailable => ConnectionManager.IsDisconnected && (Settings.IsAdvancedKillSwitchActive() || ConnectionManager.IsNetworkBlocked);
 
     public KillSwitchIconViewModel(
         IConnectionManager connectionManager,

@@ -19,6 +19,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Common.Legacy.Vpn;
@@ -32,10 +33,11 @@ public interface IVpnConnectionStateMachine
 
     void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials);
     void Reconnect();
-    void Disconnect(VpnError vpnError = VpnError.None);
+    void Disconnect(VpnError vpnError = VpnError.None, DisconnectionIntent intent = DisconnectionIntent.Unexpected);
     void ReportDisconnected(VpnError error);
     void UpdateVpnConfig(VpnFeatures vpnFeatures);
     void SubscribeToStateChanged(Func<VpnState, Task> action);
 
-    Task DisconnectAsync();
+    Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected);
+    Task<MaintenanceShutdownResult> PrepareMaintenanceShutdownAsync(string reason, CancellationToken cancellationToken = default);
 }

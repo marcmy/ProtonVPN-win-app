@@ -27,7 +27,9 @@ using ProtonVPN.Client.Localization.Contracts;
 using ProtonVPN.Client.Localization.Extensions;
 using ProtonVPN.Client.Logic.Connection.Contracts;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Client.Settings.Contracts.Enums;
 using ProtonVPN.Client.Settings.Contracts.Extensions;
+using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Configurations.Contracts;
 using ProtonVPN.Logging.Contracts;
 using ProtonVPN.Logging.Contracts.Events.AppLogs;
@@ -82,7 +84,8 @@ public class AppExitInvoker : IAppExitInvoker
 
     private async Task InternalRestartAsync(bool isToOpenOnDesktop)
     {
-        await InternalExitAsync(isToAskForExitConfirmation: false);
+        // Client restarts (e.g., IPC recovery or updater) are not explicit user exits and must not disarm Standard Kill Switch.
+        await InternalExitAsync(isToAskForExitConfirmation: false, disconnectionIntent: DisconnectionIntent.Unexpected);
         Program.ReleaseMutex();
         StartNewAppProcess(isToOpenOnDesktop);
     }
@@ -96,17 +99,35 @@ public class AppExitInvoker : IAppExitInvoker
 
     public async Task ExitWithConfirmationAsync()
     {
-        await _uiThreadDispatcher.TryEnqueueAsync(() => InternalExitAsync(isToAskForExitConfirmation: true));
+        await _uiThreadDispatcher.TryEnqueueAsync(() => InternalExitAsync(
+            isToAskForExitConfirmation: true,
+            disconnectionIntent: DisconnectionIntent.UserRequested));
     }
 
     public async Task ForceExitAsync()
     {
-        await _uiThreadDispatcher.TryEnqueueAsync(() => InternalExitAsync(isToAskForExitConfirmation: false));
+        await _uiThreadDispatcher.TryEnqueueAsync(() => InternalExitAsync(
+            isToAskForExitConfirmation: false,
+            disconnectionIntent: DisconnectionIntent.Unexpected));
     }
 
-    private async Task InternalExitAsync(bool isToAskForExitConfirmation)
+    public async Task MaintenanceExitAsync()
     {
-        _logger.Info<AppStopLog>($"Exiting application requested (Ask for exit confirmation: {isToAskForExitConfirmation})");
+        await _uiThreadDispatcher.TryEnqueueAsync(InternalMaintenanceExitAsync);
+    }
+
+    private Task InternalMaintenanceExitAsync()
+    {
+        _logger.Info<AppStopLog>("Exiting application for maintenance shutdown without releasing kill switch or stopping VPN service.");
+        _mainWindowActivator.MarkMaintenanceExit();
+        _mainWindowActivator.Exit();
+        return Task.CompletedTask;
+    }
+
+    private async Task InternalExitAsync(bool isToAskForExitConfirmation, DisconnectionIntent disconnectionIntent)
+    {
+        _logger.Info<AppStopLog>(
+            $"Exiting application requested (Ask for exit confirmation: {isToAskForExitConfirmation}, DisconnectionIntent: {disconnectionIntent})");
 
         if (isToAskForExitConfirmation)
         {
@@ -141,16 +162,25 @@ public class AppExitInvoker : IAppExitInvoker
             }
         }
 
-        if (!_connectionManager.IsDisconnected)
+        bool shouldReleaseArmedStandardKillSwitch = disconnectionIntent == DisconnectionIntent.UserRequested &&
+            _connectionManager.IsDisconnected &&
+            _connectionManager.IsNetworkBlocked &&
+            _settings.IsKillSwitchEnabled &&
+            _settings.KillSwitchMode == KillSwitchMode.Standard;
+
+        if (!_connectionManager.IsDisconnected || shouldReleaseArmedStandardKillSwitch)
         {
-            _logger.Info<AppStopLog>("Awaiting disconnection before continuing the exit procedure");
+            _logger.Info<AppStopLog>(
+                $"Awaiting disconnection before continuing the exit procedure (Intent: {disconnectionIntent}, ReleaseArmedStandardKillSwitch: {shouldReleaseArmedStandardKillSwitch})");
             await _mainWindowOverlayActivator.ShowLoadingMessageAsync(
                 new MessageDialogParameters
                 {
                     Title = _localizer.Get("Exit_Title"),
                     Message = _localizer.Get("Exit_Message"),
                     ShowLoadingAnimation = true
-                }, Task.WhenAny(_connectionManager.DisconnectAsync(VpnTriggerDimension.Exit), Task.Delay(EXIT_DISCONNECTION_TIMEOUT_IN_MS)));
+                }, Task.WhenAny(
+                    _connectionManager.DisconnectAsync(VpnTriggerDimension.Exit, disconnectionIntent),
+                    Task.Delay(EXIT_DISCONNECTION_TIMEOUT_IN_MS)));
 
             // Keep a slight delay before exit so the app can process the Disconnected event message
             await Task.Delay(EXIT_DISCONNECTION_DELAY_IN_MS);

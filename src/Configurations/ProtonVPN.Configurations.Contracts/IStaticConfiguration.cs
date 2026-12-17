@@ -53,6 +53,7 @@ public interface IStaticConfiguration
     string DiagnosticLogsZipFilePath { get; }
     string GuestHoleServersJsonFilePath { get; }
     string ServiceSettingsFilePath { get; }
+    string KillSwitchStateFilePath { get; }
     string WireGuardServerRoutesFilePath { get; }
     string LegacyAppLocalData { get; }
     string IPv6PrefixTreeFilePath { get; }

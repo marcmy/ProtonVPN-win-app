@@ -47,6 +47,14 @@ public class VpnServiceCaller : ServiceCallerBase<IVpnController>, IVpnServiceCa
         return InvokeAsync((c, ct) => c.Disconnect(disconnectionRequest, ct).Wrap());
     }
 
+    public Task<Result<MaintenanceShutdownResponseIpcEntity>> PrepareMaintenanceShutdownAsync(
+        MaintenanceShutdownRequestIpcEntity request,
+        CancellationToken cancellationToken = default)
+    {
+        return InvokeAsync((c, ct) => c.PrepareMaintenanceShutdown(request, ct),
+            cancellationToken: cancellationToken, recoverOnFailure: false);
+    }
+
     public Task<Result<NetworkTrafficIpcEntity>> GetNetworkTrafficAsync()
     {
          return InvokeAsync((c, ct) => c.GetNetworkTraffic(ct));

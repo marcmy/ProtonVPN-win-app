@@ -18,9 +18,12 @@
  */
 
 using ProtonVPN.Client.Logic.Connection.Contracts.Enums;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
+using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
 using ProtonVPN.StatisticalEvents.Contracts.Dimensions;
 using ConnectionDetails = ProtonVPN.Client.Logic.Connection.Contracts.Models.ConnectionDetails;
+using DisconnectionIntent = ProtonVPN.Common.Core.Networking.DisconnectionIntent;
 
 namespace ProtonVPN.Client.Logic.Connection.Contracts;
 
@@ -37,11 +40,15 @@ public interface IConnectionManager
     bool IsNetworkBlocked { get; }
     bool IsTwoFactorError { get; }
     bool IsMobileHotspotError { get; }
+    bool IsMaintenanceShutdownInProgress { get; }
 
     Task ConnectAsync(VpnTriggerDimension vpnConnectionTrigger, IConnectionIntent? connectionIntent = null);
+    Task ConnectAsync(VpnTriggerDimension vpnConnectionTrigger, IConnectionIntent? connectionIntent, ConnectionReconnectPreference? reconnectPreference);
     Task<bool> ReconnectIfNotRecentlyReconnectedAsync();
     Task<bool> ReconnectAsync(VpnTriggerDimension vpnConnectionTrigger);
     Task DisconnectAsync(VpnTriggerDimension vpnTriggerDimension);
+    Task DisconnectAsync(VpnTriggerDimension vpnTriggerDimension, DisconnectionIntent disconnectionIntent, VpnError vpnError = VpnError.None);
+    Task<MaintenanceShutdownResponseIpcEntity?> PrepareMaintenanceShutdownAsync(string reason, CancellationToken cancellationToken = default);
 
     Task InitializeAsync(IConnectionIntent? connectionIntent);
 }

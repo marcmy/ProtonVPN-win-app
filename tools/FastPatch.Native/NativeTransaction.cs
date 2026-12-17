@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 
 namespace ProtonVPN.FastPatch.Native;
 
@@ -15,6 +16,9 @@ internal sealed class NativeTransaction
     public string Version => Payload.Required(journal, "version");
     public bool ClientWasRunning => journal["client"]!.GetValue<bool>();
     public bool Committed => Payload.Required(journal, "phase") == "committed";
+    public bool IsNegotiating => Payload.Required(journal, "phase") == "negotiating";
+    public bool NeedsFileRollback => Payload.Required(journal, "phase") == "applying";
+    public bool RequiresPersistentProtection => journal["protectedMaintenance"]?.GetValue<bool>() == true;
     public string[] RunningServices => journal["services"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
     private string Snapshot => Paths.Under(stateRoot, "backup-" + Payload.Required(journal, "id"));
 
@@ -29,18 +33,20 @@ internal sealed class NativeTransaction
 
     public static NativeTransaction? Open(string root, string stateRoot)
     {
+        ProtectedPaths.CheckPrivateDirectory(stateRoot);
         string file = Paths.Under(stateRoot, "pending.json");
-        if (!File.Exists(file)) return null;
-        ProtectedPaths.Check(file);
+        if (!ProtectedPaths.ExistsRaw(file)) return null;
+        ProtectedPaths.CheckPrivate(file);
         return new(root, stateRoot, JsonNode.Parse(File.ReadAllText(file))!.AsObject());
     }
 
-    public static NativeTransaction Begin(string root, string stateRoot, string version, string[] services, bool client)
+    public static NativeTransaction Begin(string root, string stateRoot, string version, string[] services, bool client, bool negotiating = false)
     {
         if (Open(root, stateRoot) != null) throw new IOException("A pending native transaction must be recovered first.");
         var value = new JsonObject
         {
-            ["id"] = Guid.NewGuid().ToString("N"), ["version"] = version, ["phase"] = "preparing",
+            ["id"] = Guid.NewGuid().ToString("N"), ["version"] = version, ["phase"] = negotiating ? "negotiating" : "preparing",
+            ["protectedMaintenance"] = false,
             ["client"] = client, ["services"] = new JsonArray(services.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
             ["entries"] = new JsonArray(), ["directories"] = new JsonArray()
         };
@@ -50,12 +56,25 @@ internal sealed class NativeTransaction
         return tx;
     }
 
+    public void RecordMaintenance(string[] services, bool verified)
+    {
+        if (!IsNegotiating) throw new InvalidOperationException("Maintenance negotiation is not pending.");
+        journal["services"] = new JsonArray(services.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+        journal["protectedMaintenance"] = verified;
+        journal["phase"] = "preparing";
+        Save();
+    }
+
     private void Validate()
     {
         if (!Guid.TryParseExact(Payload.Required(journal, "id"), "N", out _) ||
             !System.Text.RegularExpressions.Regex.IsMatch(Version, @"^\d+\.\d+\.\d+(\.\d+)?$") ||
-            Payload.Required(journal, "phase") is not ("preparing" or "applying" or "committed"))
+            Payload.Required(journal, "phase") is not ("negotiating" or "preparing" or "applying" or "committed"))
             throw new InvalidDataException("Invalid native recovery journal.");
+        if (IsNegotiating && (journal["entries"]!.AsArray().Count != 0 || journal["directories"]!.AsArray().Count != 0))
+            throw new InvalidDataException("Negotiation journal must not contain file changes.");
+        if (journal["protectedMaintenance"] is not null)
+            _ = RequiresPersistentProtection;
         if (RunningServices.Any(s => s != VpnServices.Main && s != VpnServices.WireGuard))
             throw new InvalidDataException("Invalid service in journal.");
         var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -96,14 +115,14 @@ internal sealed class NativeTransaction
     private void Save()
     {
         Validate();
-        ProtectedPaths.CheckPrivate(stateRoot);
+        ProtectedPaths.CheckPrivateDirectory(stateRoot);
         string temp = Paths.Under(stateRoot, "journal-" + Guid.NewGuid().ToString("N") + ".tmp");
         try
         {
             WriteBytes(temp, Encoding.UTF8.GetBytes(journal.ToJsonString()));
-            if (File.Exists(journalPath)) ProtectedPaths.Check(journalPath);
+            if (ProtectedPaths.ExistsRaw(journalPath)) ProtectedPaths.CheckPrivate(journalPath);
             MoveDurable(temp, journalPath);
-            ProtectedPaths.Check(journalPath);
+            ProtectedPaths.CheckPrivate(journalPath);
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
@@ -136,28 +155,35 @@ internal sealed class NativeTransaction
             string? old = null, oldAcl = null;
             if (item.Existed)
             {
+                SafeFileHandle handle = OpenDestinationExclusive(item.Destination, item.Relative);
+                FileStream? input = null;
                 try
                 {
-                    using var input = File.Open(item.Destination, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    ProtectedPaths.CheckHandle(handle, item.Destination, privateOnly: false, ancestorOnly: false);
+                    oldAcl = ProtectedPaths.ReadDaclSddl(handle, item.Destination);
+                    string snapshot = Paths.Under(Snapshot, item.Relative);
+                    EnsurePrivateDirectoryTree(Snapshot, Path.GetDirectoryName(snapshot)!);
+                    input = new FileStream(handle, FileAccess.ReadWrite, bufferSize: 65536, isAsync: false);
+                    using (var output = File.Open(snapshot, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    {
+                        input.CopyTo(output);
+                        output.Flush(true);
+                    }
+                    ProtectedPaths.CheckPrivate(snapshot);
+                    old = Hashing.File(snapshot);
+                    input.Position = 0;
+                    if (!Hashing.Equal(old, Hashing.Stream(input))) throw new IOException("Snapshot verification failed.");
                 }
-                catch (IOException ex) { throw new IOException($"Locked destination: {item.Relative}. {RestartManager.Describe(item.Destination)}", ex); }
-                string snapshot = Paths.Under(Snapshot, item.Relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(snapshot)!);
-                using (var input = File.Open(item.Destination, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var output = File.Open(snapshot, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                finally
                 {
-                    input.CopyTo(output);
-                    output.Flush(true);
+                    if (input != null) input.Dispose();
+                    else handle.Dispose();
                 }
-                ProtectedPaths.Check(snapshot);
-                old = Hashing.File(snapshot);
-                oldAcl = ReadAcl(item.Destination);
-                if (!Hashing.Equal(old, Hashing.File(item.Destination))) throw new IOException("Snapshot verification failed.");
             }
             for (string? parent = Path.GetDirectoryName(item.Destination); parent != null && !Directory.Exists(parent); parent = Path.GetDirectoryName(parent))
                 dirs.Add(Path.GetRelativePath(root, parent).Replace('\\', '/'));
             string temporary = StagingPath(item.Destination);
-            if (File.Exists(temporary) || Directory.Exists(temporary))
+            if (ProtectedPaths.ExistsRaw(temporary))
                 throw new IOException("Unexpected transaction staging path.");
             entries.Add((JsonNode)new JsonObject { ["path"] = item.Relative, ["old"] = old, ["oldAcl"] = oldAcl, ["new"] = item.Hash });
         }
@@ -273,9 +299,59 @@ internal sealed class NativeTransaction
             throw new IOException($"File permissions did not round-trip: {path}");
     }
 
+    private static SafeFileHandle OpenDestinationExclusive(string destination, string relative)
+    {
+        const uint genericReadWriteAndReadControl = 0xC0020000u; // GENERIC_READ | GENERIC_WRITE | READ_CONTROL
+        const uint openExisting = 3u;
+        const uint fileFlagOpenReparsePoint = 0x00200000u;
+        var handle = CreateFileW(destination, genericReadWriteAndReadControl, 0u, IntPtr.Zero, openExisting, fileFlagOpenReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            int error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            if (error is 32 or 33)
+                throw new IOException($"Locked destination: {relative}. {RestartManager.Describe(destination)}", new Win32Exception(error));
+            throw new Win32Exception(error, $"Open destination {relative}");
+        }
+        return handle;
+    }
+
+    private static void EnsurePrivateDirectoryTree(string privateRoot, string directory)
+    {
+        string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(privateRoot));
+        string dirFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        if (dirFull.Equals(rootFull, StringComparison.OrdinalIgnoreCase))
+        {
+            ProtectedPaths.CheckPrivateDirectory(rootFull);
+            return;
+        }
+        string prefix = rootFull + Path.DirectorySeparatorChar;
+        if (!dirFull.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Snapshot directory escapes private root.");
+        ProtectedPaths.CheckPrivateDirectory(rootFull);
+        string current = rootFull;
+        foreach (string segment in dirFull[prefix.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries))
+        {
+            current = Path.Combine(current, segment);
+            if (!Directory.Exists(current))
+                Directory.CreateDirectory(current);
+            ProtectedPaths.CheckPrivate(current);
+        }
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
+
     private string StagingPath(string destination) => Path.Combine(Path.GetDirectoryName(destination)!,
-        ".fastpatch-" + Payload.Required(journal, "id") + "-" +
-        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(destination.ToUpperInvariant()))));
+        ".fp-" + Payload.Required(journal, "id")[..16] + "-" +
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(destination.ToUpperInvariant())))[..24]);
 
     private void RemoveStaging(string destination)
     {
@@ -320,7 +396,7 @@ internal sealed class NativeTransaction
     public void Rollback()
     {
         if (Committed) throw new InvalidOperationException("Committed transaction cannot be rolled back implicitly.");
-        ProtectedPaths.CheckPrivate(Snapshot);
+        ProtectedPaths.CheckPrivateDirectory(Snapshot);
         foreach (var node in journal["entries"]!.AsArray().Reverse())
         {
             var entry = node!.AsObject();
@@ -332,8 +408,14 @@ internal sealed class NativeTransaction
             string? oldAcl = entry["oldAcl"]?.GetValue<string>();
             if (old == null)
             {
-                // The destination was absent when journaled.
-                if (File.Exists(destination)) File.Delete(destination);
+                // The destination was absent when journaled. Because publication is atomic,
+                // any existing file here must match the journaled replacement hash.
+                if (File.Exists(destination))
+                {
+                    if (!Hashing.Equal(Hashing.File(destination), ReadHash(entry, "new")))
+                        throw new IOException($"Unexpected content during recovery: {relative}");
+                    File.Delete(destination);
+                }
                 continue;
             }
             if (File.Exists(destination) && Hashing.Equal(Hashing.File(destination), old))
@@ -346,6 +428,7 @@ internal sealed class NativeTransaction
                 throw new IOException($"Unexpected content during recovery: {relative}");
             string snapshot = Paths.Under(Snapshot, relative);
             ProtectedPaths.CheckTreePath(Snapshot, snapshot);
+            ProtectedPaths.CheckPrivate(snapshot);
             if (!Hashing.Equal(Hashing.File(snapshot), old)) throw new IOException($"Rollback hash mismatch: {relative}");
             using var input = File.Open(snapshot, FileMode.Open, FileAccess.Read, FileShare.Read);
             Replace(destination, input, old, File.Exists(destination), oldAcl);
@@ -366,7 +449,8 @@ internal sealed class NativeTransaction
 
     public void Finish()
     {
-        ProtectedPaths.Check(journalPath);
+        ProtectedPaths.CheckPrivate(journalPath);
+        ProtectedPaths.CheckPrivateDirectory(Snapshot);
         // Retain the completed journal with its snapshot, so a backup can be
         // inspected independently of the mutable installed manifest.
         string receipt = Paths.Under(Snapshot, "transaction-receipt.json");

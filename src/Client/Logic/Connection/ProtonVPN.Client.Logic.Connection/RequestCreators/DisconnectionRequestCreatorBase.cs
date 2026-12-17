@@ -23,6 +23,7 @@ using ProtonVPN.Client.Settings.Contracts;
 using ProtonVPN.EntityMapping.Contracts;
 using ProtonVPN.Logging.Contracts;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
+using DisconnectionIntent = ProtonVPN.Common.Core.Networking.DisconnectionIntent;
 
 namespace ProtonVPN.Client.Logic.Connection.RequestCreators;
 
@@ -38,11 +39,17 @@ public abstract class DisconnectionRequestCreatorBase : RequestCreatorBase
 
     public DisconnectionRequestIpcEntity Create(VpnError vpnError)
     {
+        return Create(vpnError, DisconnectionIntent.Unexpected);
+    }
+
+    public DisconnectionRequestIpcEntity Create(VpnError vpnError, DisconnectionIntent intent)
+    {
         return new DisconnectionRequestIpcEntity
         {
             RetryId = Guid.NewGuid(),
             Settings = GetSettings(),
-            ErrorType = EntityMapper.Map<VpnError, VpnErrorTypeIpcEntity>(vpnError)
+            ErrorType = EntityMapper.Map<VpnError, VpnErrorTypeIpcEntity>(vpnError),
+            Intent = EntityMapper.Map<DisconnectionIntent, DisconnectionIntentIpcEntity>(intent),
         };
     }
 }

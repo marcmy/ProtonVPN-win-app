@@ -19,10 +19,12 @@
 
 using ProtonVPN.Client.Logic.Connection.Contracts.Enums;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
+using DisconnectionIntent = ProtonVPN.Common.Core.Networking.DisconnectionIntent;
 
 namespace ProtonVPN.Client.Logic.Connection.Contracts.RequestCreators;
 
 public interface IDisconnectionRequestCreator
 {
     DisconnectionRequestIpcEntity Create(VpnError vpnError = VpnError.None);
+    DisconnectionRequestIpcEntity Create(VpnError vpnError, DisconnectionIntent intent);
 }

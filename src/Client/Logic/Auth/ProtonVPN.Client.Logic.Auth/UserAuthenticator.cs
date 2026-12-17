@@ -33,9 +33,11 @@ using ProtonVPN.Client.Logic.Servers.Contracts;
 using ProtonVPN.Client.Logic.Users.Contracts;
 using ProtonVPN.Client.Logic.Users.Contracts.Messages;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Client.Settings.Contracts.Enums;
 using ProtonVPN.Client.Settings.Contracts.Migrations;
 using ProtonVPN.Client.Settings.Contracts.Observers;
 using ProtonVPN.Common.Core.Extensions;
+using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Logging.Contracts;
 using ProtonVPN.Logging.Contracts.Events.AppLogs;
 using ProtonVPN.Logging.Contracts.Events.UserLogs;
@@ -351,9 +353,19 @@ public class UserAuthenticator : IUserAuthenticator,
         {
             SetAuthenticationStatus(AuthenticationStatus.LoggingOut);
 
-            if (!_connectionManager.IsDisconnected)
+            DisconnectionIntent disconnectionIntent = reason == LogoutReason.UserAction
+                ? DisconnectionIntent.UserRequested
+                : DisconnectionIntent.Unexpected;
+
+            bool shouldDisconnect = !_connectionManager.IsDisconnected ||
+                (reason == LogoutReason.UserAction &&
+                 _connectionManager.IsNetworkBlocked &&
+                 _settings.IsKillSwitchEnabled &&
+                 _settings.KillSwitchMode == KillSwitchMode.Standard);
+
+            if (shouldDisconnect)
             {
-                await _connectionManager.DisconnectAsync(VpnTriggerDimension.Signout);
+                await _connectionManager.DisconnectAsync(VpnTriggerDimension.Signout, disconnectionIntent);
             }
 
             _connectionCertificateManager.DeleteKeyPairAndCertificate();

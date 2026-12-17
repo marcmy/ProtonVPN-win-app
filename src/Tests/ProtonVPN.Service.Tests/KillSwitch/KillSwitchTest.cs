@@ -128,27 +128,32 @@ public class KillSwitchTest
     }
 
     [TestMethod]
-    [DataRow(VpnStatus.Disconnecting, VpnError.None, KillSwitchMode.Off, false, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.None, KillSwitchMode.Soft, false, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.None, KillSwitchMode.Off, true, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.None, KillSwitchMode.Soft, true, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, KillSwitchMode.Off, false, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, KillSwitchMode.Off, true, false)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, KillSwitchMode.Soft, false, true)]
-    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, KillSwitchMode.Soft, true, true)]
-    [DataRow(VpnStatus.Disconnected, VpnError.None, KillSwitchMode.Off, false, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.None, KillSwitchMode.Soft, false, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.None, KillSwitchMode.Off, true, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.None, KillSwitchMode.Soft, true, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, KillSwitchMode.Off, false, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, KillSwitchMode.Off, true, false)]
-    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, KillSwitchMode.Soft, false, true)]
-    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, KillSwitchMode.Soft, true, true)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Off, false, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Off, true, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Soft, true, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.None, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, true, true)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Off, false, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Off, true, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnecting, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, true, true)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Off, false, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Off, true, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.UserRequested, KillSwitchMode.Soft, true, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, true, true)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.Maintenance, KillSwitchMode.Soft, true, true)]
+    [DataRow(VpnStatus.Disconnected, VpnError.None, DisconnectionIntent.Maintenance, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Off, false, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Off, true, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, false, false)]
+    [DataRow(VpnStatus.Disconnected, VpnError.NetshError, DisconnectionIntent.Unexpected, KillSwitchMode.Soft, true, true)]
     public void ExpectedLeakProtectionStatus_ShouldBe_Expected_WhenDisconnecting(VpnStatus status, VpnError error,
-        KillSwitchMode killSwitchMode, bool leakProtectionEnabled, bool expected)
+        DisconnectionIntent intent, KillSwitchMode killSwitchMode, bool leakProtectionEnabled, bool expected)
     {
         // Arrange
-        var state = new VpnState(status, error, default);
+        var state = new VpnState(status, error, default, intent);
         _serviceSettings.KillSwitchMode.Returns(killSwitchMode);
         _firewall.LeakProtectionEnabled.Returns(leakProtectionEnabled);
         Service.KillSwitch.KillSwitch killSwitch =
@@ -204,7 +209,8 @@ public class KillSwitchTest
             "1.1.1.1",
             REMOTE_IP,
             443,
-            default);
+            default,
+            disconnectionIntent: manualDisconnect ? DisconnectionIntent.UserRequested : DisconnectionIntent.Unexpected);
     }
 
     private VpnState GetConnectedVpnState()

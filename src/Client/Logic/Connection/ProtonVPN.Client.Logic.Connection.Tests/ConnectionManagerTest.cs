@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -20,12 +20,15 @@
 using NSubstitute;
 using ProtonVPN.Client.EventMessaging.Contracts;
 using ProtonVPN.Client.Logic.Auth.Contracts;
+using ProtonVPN.Client.Logic.Connection.Contracts;
 using ProtonVPN.Client.Logic.Connection.Contracts.Enums;
 using ProtonVPN.Client.Logic.Connection.Contracts.Messages;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Features;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Locations.Countries;
 using ProtonVPN.Client.Logic.Connection.Contracts.RequestCreators;
+using ProtonVPN.Client.Logic.Connection.Contracts.SerializableEntities.Intents;
 using ProtonVPN.Client.Logic.Connection.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Statistics;
 using ProtonVPN.Client.Logic.Servers.Contracts;
@@ -33,13 +36,15 @@ using ProtonVPN.Client.Logic.Servers.Contracts.Models;
 using ProtonVPN.Client.Logic.Services.Contracts;
 using ProtonVPN.Client.Logic.Users.Contracts.Messages;
 using ProtonVPN.Client.Settings.Contracts;
-using ProtonVPN.Common.Core.Networking;
+using ProtonVPN.Common.Legacy.Abstract;
 using ProtonVPN.EntityMapping.Contracts;
 using ProtonVPN.Logging.Contracts;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Crypto;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.LocalAgent;
 using ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn;
 using ProtonVPN.StatisticalEvents.Contracts.Dimensions;
+using DisconnectionIntent = ProtonVPN.Common.Core.Networking.DisconnectionIntent;
+using VpnProtocol = ProtonVPN.Common.Core.Networking.VpnProtocol;
 
 namespace ProtonVPN.Client.Logic.Connection.Tests;
 
@@ -64,6 +69,7 @@ public class ConnectionManagerTest
     private IConnectionStatisticalEventsManager? _statisticalEventManager;
     private IConnectionKeyManager? _connectionKeyManager;
     private IServersUpdater _serversUpdater = null!;
+    private IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
 
     [TestInitialize]
     public void Initialize()
@@ -84,6 +90,7 @@ public class ConnectionManagerTest
         _statisticalEventManager = Substitute.For<IConnectionStatisticalEventsManager>();
         _connectionKeyManager = Substitute.For<IConnectionKeyManager>();
         _serversUpdater = Substitute.For<IServersUpdater>();
+        _maintenanceReconnectStorage = Substitute.For<IMaintenanceReconnectStorage>();
 
         _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(GetConnectionRequestIpcEntity());
         _reconnectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(GetConnectionRequestIpcEntity());
@@ -295,14 +302,16 @@ public class ConnectionManagerTest
     public async Task DisconnectFromGuestHoleAsync_ShouldUseGuestHoleDisconnectionRequestCreator()
     {
         DisconnectionRequestIpcEntity guestHoleRequest = new();
-        _guestHoleDisconnectionRequestCreator!.Create().Returns(guestHoleRequest);
+        _guestHoleDisconnectionRequestCreator!
+            .Create(VpnError.None, DisconnectionIntent.UserRequested)
+            .Returns(guestHoleRequest);
 
         ConnectionManager connectionManager = GetConnectionManager();
 
         await connectionManager.DisconnectFromGuestHoleAsync();
 
-        _guestHoleDisconnectionRequestCreator.Received(1).Create();
-        _disconnectionRequestCreator!.DidNotReceive().Create();
+        _guestHoleDisconnectionRequestCreator.Received(1).Create(VpnError.None, DisconnectionIntent.UserRequested);
+        _disconnectionRequestCreator!.DidNotReceive().Create(Arg.Any<VpnError>(), Arg.Any<DisconnectionIntent>());
         await _vpnServiceCaller!.Received(1).DisconnectAsync(guestHoleRequest);
         Assert.IsNull(connectionManager.CurrentConnectionIntent);
     }
@@ -312,7 +321,9 @@ public class ConnectionManagerTest
     {
         DisconnectionRequestIpcEntity guestHoleRequest = new();
         ConnectionRequestIpcEntity normalRequest = GetConnectionRequestIpcEntity();
-        _guestHoleDisconnectionRequestCreator!.Create().Returns(guestHoleRequest);
+        _guestHoleDisconnectionRequestCreator!
+            .Create(VpnError.NoneKeepEnabledKillSwitch, DisconnectionIntent.Unexpected)
+            .Returns(guestHoleRequest);
         _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(normalRequest);
         _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
 
@@ -365,7 +376,9 @@ public class ConnectionManagerTest
         };
 
         DisconnectionRequestIpcEntity guestHoleRequest = new();
-        _guestHoleDisconnectionRequestCreator!.Create().Returns(guestHoleRequest);
+        _guestHoleDisconnectionRequestCreator!
+            .Create(VpnError.NoneKeepEnabledKillSwitch, DisconnectionIntent.Unexpected)
+            .Returns(guestHoleRequest);
         _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
         _serversLoader!.GetServers().Returns([server]);
         _entityMapper!
@@ -425,6 +438,141 @@ public class ConnectionManagerTest
         _ = _connectionRequestCreator!.Received(1).CreateAsync(Arg.Any<IConnectionIntent>());
     }
 
+    [TestMethod]
+    public async Task DisconnectAsync_ValidationFailureAndNullReconnectIntent_UseUnexpectedIntent()
+    {
+        DisconnectionRequestIpcEntity unexpectedRequest = new();
+        _disconnectionRequestCreator!
+            .Create(Arg.Any<VpnError>(), DisconnectionIntent.Unexpected)
+            .Returns(unexpectedRequest);
+
+        // Request with zero servers triggers VpnError.NoServers validation failure
+        _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(new ConnectionRequestIpcEntity
+        {
+            Servers = [],
+            Credentials = new VpnCredentialsIpcEntity(),
+        });
+
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+
+        _disconnectionRequestCreator.Received(1).Create(VpnError.NoServers, DisconnectionIntent.Unexpected);
+        await _vpnServiceCaller!.Received(1).DisconnectAsync(unexpectedRequest);
+
+        // Reconnect with null CurrentConnectionIntent must also use Unexpected intent
+        _disconnectionRequestCreator.ClearReceivedCalls();
+        bool reconnecting = await manager.ReconnectAsync(VpnTriggerDimension.Auto);
+        Assert.IsFalse(reconnecting);
+        _disconnectionRequestCreator.Received(1).Create(VpnError.None, DisconnectionIntent.Unexpected);
+    }
+
+    [TestMethod]
+    public async Task PrepareMaintenanceShutdownAsync_WhenConnected_SavesReconnectStateAndCallsService()
+    {
+        SetupStatusMapping();
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        _settings.IsKillSwitchEnabled.Returns(true);
+        _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
+            .Returns(new SerializableConnectionIntent());
+        _vpnServiceCaller!.PrepareMaintenanceShutdownAsync(Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>())
+            .Returns(Result.Ok(new MaintenanceShutdownResponseIpcEntity
+            {
+                WasConnectionActive = true,
+                WasKillSwitchArmed = true,
+                KillSwitchMode = ProtonVPN.ProcessCommunication.Contracts.Entities.Vpn.KillSwitchModeIpcEntity.Soft,
+                IsPersistentProtectionVerified = true,
+            }));
+
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        await manager.HandleAsync(GetVpnStateIpcEntity(VpnStatusIpcEntity.Connected));
+
+        MaintenanceShutdownResponseIpcEntity? response = await manager.PrepareMaintenanceShutdownAsync("fastpatch");
+
+        Assert.IsNotNull(response);
+        Assert.IsTrue(response.IsPersistentProtectionVerified);
+        Assert.IsTrue(manager.IsMaintenanceShutdownInProgress);
+        _maintenanceReconnectStorage!.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s => s.ConnectionIntent != null));
+    }
+
+    [TestMethod]
+    public async Task PrepareMaintenanceShutdownAsync_WhenReconnectSaveFails_DoesNotDisconnectService()
+    {
+        SetupStatusMapping();
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
+            .Returns(new SerializableConnectionIntent());
+        _maintenanceReconnectStorage!.When(s => s.Save(Arg.Any<MaintenanceReconnectState>()))
+            .Do(_ => throw new IOException("Simulated disk failure"));
+
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        await manager.HandleAsync(GetVpnStateIpcEntity(VpnStatusIpcEntity.Connected));
+
+        Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("fastpatch"));
+        Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+        await _vpnServiceCaller!.DidNotReceive().PrepareMaintenanceShutdownAsync(
+            Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+    }
+
+    [TestMethod]
+    public async Task MaintenanceShutdown_RejectsWhileConnectionRequestIsBeingBuilt()
+    {
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        TaskCompletionSource<ConnectionRequestIpcEntity> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(pending.Task);
+        ConnectionManager manager = GetConnectionManager();
+        Task connecting = manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        try
+        {
+            Assert.IsFalse(connecting.IsCompleted);
+            Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("fastpatch"));
+            Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+            await _vpnServiceCaller!.DidNotReceive().PrepareMaintenanceShutdownAsync(
+                Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            pending.TrySetResult(GetConnectionRequestIpcEntity());
+            await connecting;
+        }
+    }
+
+    [TestMethod]
+    public async Task MaintenanceShutdown_BlocksOverlappingConnectionOperations_AndReopensOnFailure()
+    {
+        TaskCompletionSource<Result<MaintenanceShutdownResponseIpcEntity>> pending =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _vpnServiceCaller!.PrepareMaintenanceShutdownAsync(Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>())
+            .Returns(pending.Task);
+        ConnectionManager manager = GetConnectionManager();
+        Task<MaintenanceShutdownResponseIpcEntity?> maintenance = manager.PrepareMaintenanceShutdownAsync("fastpatch");
+        try
+        {
+            Assert.IsTrue(manager.IsMaintenanceShutdownInProgress);
+            Assert.IsFalse(manager.IsConnectAllowed);
+            _maintenanceReconnectStorage!.ClearReceivedCalls();
+            await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+            await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
+            Assert.IsFalse(await manager.ReconnectAsync(VpnTriggerDimension.Auto));
+            Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("duplicate"));
+            _maintenanceReconnectStorage!.DidNotReceive().Clear();
+            await _vpnServiceCaller.DidNotReceive().ConnectAsync(Arg.Any<ConnectionRequestIpcEntity>());
+            await _vpnServiceCaller.DidNotReceive().DisconnectAsync(Arg.Any<DisconnectionRequestIpcEntity>());
+            await _vpnServiceCaller.Received(1).PrepareMaintenanceShutdownAsync(
+                Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            pending.TrySetResult(Result.Fail<MaintenanceShutdownResponseIpcEntity>("fixture failure"));
+            await maintenance;
+        }
+
+        Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+        await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
+        await _vpnServiceCaller.Received(1).DisconnectAsync(Arg.Any<DisconnectionRequestIpcEntity>());
+    }
+
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()
     {
         return new ConnectionRequestIpcEntity()
@@ -464,7 +612,8 @@ public class ConnectionManagerTest
             _guestHoleDisconnectionRequestCreator!,
             _statisticalEventManager!,
             _connectionKeyManager!,
-            _serversUpdater);
+            _serversUpdater,
+            _maintenanceReconnectStorage);
     }
 
     private IConnectionIntent GetConnectionIntent(IFeatureIntent featureIntent)

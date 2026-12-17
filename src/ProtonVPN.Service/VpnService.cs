@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -44,6 +44,7 @@ namespace ProtonVPN.Service;
 
 internal partial class VpnService : ServiceBase
 {
+
     public CancellationToken CancellationToken { get; private set; }
 
     private readonly CancellationTokenSource _cancellationTokenSource;
@@ -59,6 +60,7 @@ internal partial class VpnService : ServiceBase
     private readonly INrptWatchdogScheduler _nrptWatchdogScheduler;
     private readonly INrptWatchdogStarter _nrptWatchdogStarter;
     private readonly IVpnConnectionStateMachine _vpnConnectionStateMachine;
+    private readonly IMaintenanceShutdownCoordinator _maintenanceShutdownCoordinator;
 
     public VpnService(
         ILogger logger,
@@ -73,7 +75,8 @@ internal partial class VpnService : ServiceBase
         INrptWatchdogScheduler nrptWatchdogScheduler,
         INrptWatchdogStarter nrptWatchdogStarter,
         IVpnConnectionStateMachine vpnConnectionStateMachine,
-        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim)
+        PortForwardingForAppsRouteShim portForwardingForAppsRouteShim,
+        IMaintenanceShutdownCoordinator maintenanceShutdownCoordinator)
     {
         _logger = logger;
         _issueReporter = issueReporter;
@@ -87,6 +90,7 @@ internal partial class VpnService : ServiceBase
         _nrptWatchdogStarter = nrptWatchdogStarter;
         _vpnConnectionStateMachine = vpnConnectionStateMachine;
         _portForwardingForAppsRouteShim = portForwardingForAppsRouteShim;
+        _maintenanceShutdownCoordinator = maintenanceShutdownCoordinator;
 
         powerEventNotifier.OnResume += OnPowerEventResume;
         _grpcServer.InvokingServiceStop += OnInvokingServiceStop;
@@ -130,6 +134,7 @@ internal partial class VpnService : ServiceBase
             }
 
             _grpcServer.CreateAndStart();
+            _ = new MaintenanceServicePipe(_maintenanceShutdownCoordinator, _vpnConnectionStateMachine, _logger, CancellationToken);
             _proTunManager.InitializeAsync().FireAndForget();
 
             TriggerDisconnectAsync().FireAndForget();
@@ -145,15 +150,44 @@ internal partial class VpnService : ServiceBase
         }
     }
 
+    protected override void OnShutdown()
+    {
+        _logger.Info<AppServiceStopLog>("System is shutting down; preserving armed kill switch protection.");
+        LogEvent("Service is shutting down");
+
+        try
+        {
+            _portForwardingForAppsRouteShim.StopAsync().GetAwaiter().GetResult();
+            _vpnConnectionStateMachine.DisconnectAsync(DisconnectionIntent.Unexpected).GetAwaiter().GetResult();
+            _grpcServer.StopAsync().GetAwaiter().GetResult();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error<AppServiceStopFailedLog>("An error occurred during system shutdown.", ex);
+            LogEvent($"OnShutdown: {ex}");
+            _issueReporter.CaptureError(ex);
+        }
+        finally
+        {
+            _cancellationTokenSource.Cancel();
+        }
+
+        base.OnShutdown();
+    }
+
     protected override async void OnStop()
     {
         try
         {
-            _logger.Info<AppServiceStopLog>("Service is stopping");
+            DisconnectionIntent intent = _maintenanceShutdownCoordinator.IsMaintenanceShutdownRequested
+                ? DisconnectionIntent.Maintenance
+                : DisconnectionIntent.Unexpected;
+
+            _logger.Info<AppServiceStopLog>($"Service is stopping (DisconnectionIntent: {intent})");
             LogEvent("Service is stopping");
 
             await _portForwardingForAppsRouteShim.StopAsync();
-            await _vpnConnectionStateMachine.DisconnectAsync();
+            await _vpnConnectionStateMachine.DisconnectAsync(intent);
 
             if (!_ipv6.IsEnabled)
             {
@@ -190,7 +224,9 @@ internal partial class VpnService : ServiceBase
         if (powerStatus == PowerBroadcastStatus.ResumeSuspend && _vpnConnectionStateMachine.IsConnected)
         {
             _logger.Info<ConnectionLog>("Resetting connection due to resume from sleep.");
-            _vpnConnectionStateMachine.Reconnect();
+            using IDisposable? operation = _maintenanceShutdownCoordinator.TryBeginOperation();
+            if (operation is not null)
+                _vpnConnectionStateMachine.Reconnect();
         }
 
         return true;

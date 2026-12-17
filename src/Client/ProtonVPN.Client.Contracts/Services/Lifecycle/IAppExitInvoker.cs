@@ -24,4 +24,5 @@ public interface IAppExitInvoker
     Task RestartAsync(bool isToOpenOnDesktop);
     Task ExitWithConfirmationAsync();
     Task ForceExitAsync();
+    Task MaintenanceExitAsync();
 }

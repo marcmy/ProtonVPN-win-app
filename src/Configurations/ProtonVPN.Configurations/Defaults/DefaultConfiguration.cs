@@ -141,6 +141,9 @@ public static class DefaultConfiguration
     /// <returns>C:\Program Files\Proton\VPN\v4.0.0\ServiceData\ServiceSettings.json</returns>
     public static string ServiceSettingsFilePath => Path.Combine(_serviceDataPath.Value, "ServiceSettings.json");
 
+    /// <returns>C:\Program Files\Proton\VPN\v4.0.0\ServiceData\KillSwitchState.json</returns>
+    public static string KillSwitchStateFilePath => Path.Combine(_serviceDataPath.Value, "KillSwitchState.json");
+
     /// <returns>C:\Program Files\Proton\VPN\v4.0.0\ServiceData\WireGuardServerRoutes.json</returns>
     public static string WireGuardServerRoutesFilePath => Path.Combine(_serviceDataPath.Value, "WireGuardServerRoutes.json");
 

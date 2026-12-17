@@ -1673,6 +1673,9 @@
   <data name="Home_ConnectionDetails_AdvancedKillSwitchActivated" xml:space="preserve">
     <value>Advanced kill switch activated</value>
   </data>
+  <data name="Home_ConnectionDetails_KillSwitchActivated" xml:space="preserve">
+    <value>Kill switch activated</value>
+  </data>
   <data name="Home_ConnectionDetails_ConnectToRestoreConnection" xml:space="preserve">
     <value>Connect to VPN to restore your internet connection.</value>
   </data>
@@ -2379,7 +2382,7 @@
     <value>Standard</value>
   </data>
   <data name="Settings_Connection_KillSwitch_Standard_Description" xml:space="preserve">
-    <value>Automatically disconnect from the internet if VPN connection is lost.</value>
+    <value>Blocks internet traffic if your VPN connection drops unexpectedly, crashes, restarts, or updates, and restores access when you manually disconnect or exit the app.</value>
   </data>
   <data name="Settings_Connection_NetShield_Description" xml:space="preserve">
     <value>Protect your browsing on websites and apps.</value>
@@ -4315,6 +4318,9 @@
   </data>
   <data name="Flyouts_KillSwitch_Warning_Disconnected" xml:space="preserve">
     <value>To get back online, connect to VPN or disable advanced kill switch</value>
+  </data>
+  <data name="Flyouts_KillSwitch_Standard_Warning_Disconnected" xml:space="preserve">
+    <value>To get back online, connect to VPN or disable kill switch</value>
   </data>
   <data name="Flyouts_KillSwitch_Warning_Connected" xml:space="preserve">
     <value>Advanced kill switch applies even if you intentionally disconnect from VPN</value>

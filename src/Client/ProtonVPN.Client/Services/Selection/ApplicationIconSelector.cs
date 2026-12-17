@@ -211,7 +211,7 @@ public class ApplicationIconSelector : IApplicationIconSelector,
 
     private bool ShouldShowWarningStatus()
     {
-        if (_connectionManager.IsDisconnected && _settings.IsAdvancedKillSwitchActive())
+        if (_connectionManager.IsDisconnected && (_settings.IsAdvancedKillSwitchActive() || _connectionManager.IsNetworkBlocked))
         {
             return true;
         }
