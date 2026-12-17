@@ -275,8 +275,11 @@ internal static class SelfTests
         var missingClientPipe = new MaintenanceCoordinator(
             new FakeMaintenanceTransport([1], new(false, false, false, false, "", false, "Unavailable"),
                 ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
-        Check(missingClientPipe.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main], 1).ShouldAbort,
-            "Running client without acknowledgement cannot fall back to service-only maintenance.");
+        MaintenancePreparationResult missingClientPrep = missingClientPipe.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main], 1);
+        Check(missingClientPrep.ShouldAbort && missingClientPrep.CanFinishRejectedNegotiation,
+            "Unavailable client endpoint must abort without attempting cancellation.");
+        Check(!unverifiedPrep.CanFinishRejectedNegotiation,
+            "An acknowledged maintenance request must retain the recovery path when verification fails.");
         foreach (int[] sessions in new int[][] { [2], [1, 2] })
         {
             var otherSession = new MaintenanceCoordinator(
@@ -333,7 +336,8 @@ internal static class SelfTests
                 controlOutcome: ServiceControlOutcome.Failed),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
         MaintenancePreparationResult failedControlPrep = failedControlCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
-        Check(failedControlPrep.ShouldAbort, "Unexpected SCM maintenance control failure must abort fail-closed.");
+        Check(failedControlPrep.ShouldAbort && !failedControlPrep.CanFinishRejectedNegotiation,
+            "An ambiguous service request failure must retain the recovery path.");
 
         // Coordinator: legacy client/service (no pipe + ERROR_INVALID_SERVICE_CONTROL) -> warns and does not falsely claim protection
         var legacyUnprotectedCoordinator = new MaintenanceCoordinator(
@@ -343,7 +347,8 @@ internal static class SelfTests
                 controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
         MaintenancePreparationResult legacyUnprotectedPrep = legacyUnprotectedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
-        Check(legacyUnprotectedPrep.ShouldAbort && legacyUnprotectedPrep.IsLegacyInstallation && !legacyUnprotectedPrep.IsPersistentProtectionVerified,
+        Check(legacyUnprotectedPrep.ShouldAbort && legacyUnprotectedPrep.CanFinishRejectedNegotiation &&
+            legacyUnprotectedPrep.IsLegacyInstallation && !legacyUnprotectedPrep.IsPersistentProtectionVerified,
             "Unavailable maintenance protocol without verified persistent filters must abort.");
 
         // Coordinator: legacy client/service with live Advanced WFP filters -> truthfully verifies existing persistent filters

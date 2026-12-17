@@ -24,7 +24,12 @@ internal sealed record MaintenancePreparationResult(
     bool IsLegacyInstallation,
     bool TunnelWasTornDownForMaintenance,
     bool IsPersistentProtectionVerified,
-    string StatusSummary);
+    string StatusSummary)
+{
+    // An unavailable endpoint or a pre-negotiation rejection did not deliver a
+    // maintenance request. Do not attempt cancellation on an absent legacy endpoint.
+    public bool CanFinishRejectedNegotiation => ShouldAbort && !UsedClientPipe && !UsedServiceControl;
+}
 
 internal interface IMaintenanceTransport
 {
@@ -297,7 +302,7 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
         // A running client must save its own connection intent before teardown.
         // A service-only request cannot perform that step, even with verified WFP rules.
         if (sessions.Length > 0)
-            return new(true, "The running Proton VPN client did not provide a maintenance acknowledgement. Open or restart the compatible client and retry; for a legacy upgrade, disconnect and exit intentionally first.",
+            return new(true, "The running Proton VPN client did not provide a maintenance acknowledgement. Open or restart the compatible client and retry; for a legacy upgrade, disconnect, exit the client, and stop the VPN service before retrying.",
                 false, false, false, false, false, "Running client maintenance endpoint unavailable.");
 
         if (mainServiceRunning)

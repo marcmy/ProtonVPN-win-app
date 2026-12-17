@@ -240,6 +240,14 @@ internal static class NativeInstaller
         {
             MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running, installerSessionId);
             Console.WriteLine(maintenance.StatusSummary);
+            if (maintenance.CanFinishRejectedNegotiation)
+            {
+                // No request reached a maintenance endpoint and no files were touched.
+                // A legacy client/service is expected to lack the cancellation endpoint.
+                Console.Error.WriteLine(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
+                tx.Finish();
+                return restartClient && clientSessions.Length == 0 ? 11 : 1;
+            }
             if (maintenance.ShouldAbort)
                 throw new IOException(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
 
