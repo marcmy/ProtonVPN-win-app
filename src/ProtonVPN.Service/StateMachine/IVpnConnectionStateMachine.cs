@@ -31,7 +31,7 @@ public interface IVpnConnectionStateMachine
     bool IsConnected { get; }
     VpnError LastError { get; }
 
-    void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials);
+    void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials, Guid connectionRequestId = default);
     void Reconnect();
     void Disconnect(VpnError vpnError = VpnError.None, DisconnectionIntent intent = DisconnectionIntent.Unexpected);
     void ReportDisconnected(VpnError error);

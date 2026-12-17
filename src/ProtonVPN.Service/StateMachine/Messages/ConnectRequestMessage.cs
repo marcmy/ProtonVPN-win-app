@@ -17,6 +17,7 @@
  * along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System;
 using System.Collections.Generic;
 using ProtonVPN.Common.Legacy.Vpn;
 
@@ -25,4 +26,5 @@ namespace ProtonVPN.Service.StateMachine.Messages;
 internal sealed record ConnectRequestMessage(
     IReadOnlyList<VpnHost> Servers,
     VpnConfig Config,
-    VpnCredentials Credentials) : IStateMachineMessage;
+    VpnCredentials Credentials,
+    Guid ConnectionRequestId = default) : IStateMachineMessage;

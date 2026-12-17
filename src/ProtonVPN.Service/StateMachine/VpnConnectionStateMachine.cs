@@ -64,6 +64,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     private Task? _disconnectTask;
     private readonly object _shutdownLock = new();
     private Task? _shutdownTask;
+    private Guid _connectionRequestId;
     private bool _shutdownPending; // Guarded by _sessionStateLock.
     private bool _connectionCredentialsMonitorStarted;
     private long _connectionCredentialsSubscribedVersion;
@@ -162,9 +163,9 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         StartMessageSupervisor();
     }
 
-    public void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials)
+    public void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials, Guid connectionRequestId = default)
     {
-        PostMessage(new ConnectRequestMessage(servers, config, credentials));
+        PostMessage(new ConnectRequestMessage(servers, config, credentials, connectionRequestId));
     }
 
     public void Reconnect()
@@ -844,7 +845,10 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
                 : null,
             label: server?.Label ?? string.Empty,
             connectionCertificate: connectionCertificate,
-            disconnectionIntent: disconnectionIntent);
+            disconnectionIntent: disconnectionIntent)
+        {
+            ConnectionRequestId = _connectionRequestId,
+        };
     }
 
     public void SubscribeToStateChanged(Func<VpnState, Task> action)

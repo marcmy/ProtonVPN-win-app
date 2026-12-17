@@ -161,6 +161,7 @@ internal sealed partial class VpnConnectionStateMachine
 
         CancellationToken sessionToken = GetSessionToken();
 
+        _connectionRequestId = message.ConnectionRequestId;
         _servers = message.Servers;
         _vpnConfig = message.Config;
         _credentials = message.Credentials;
@@ -285,7 +286,7 @@ internal sealed partial class VpnConnectionStateMachine
             return;
         }
 
-        await ProcessConnectRequestAsync(new ConnectRequestMessage(_servers, _vpnConfig, _credentials.Value)).ConfigureAwait(false);
+        await ProcessConnectRequestAsync(new ConnectRequestMessage(_servers, _vpnConfig, _credentials.Value, _connectionRequestId)).ConfigureAwait(false);
     }
 
     private async Task ProcessReportDisconnectedMessageAsync(ReportDisconnectedMessage message)

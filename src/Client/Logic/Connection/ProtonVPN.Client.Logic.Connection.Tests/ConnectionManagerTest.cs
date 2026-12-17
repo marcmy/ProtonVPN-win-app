@@ -36,6 +36,7 @@ using ProtonVPN.Client.Logic.Servers.Contracts.Models;
 using ProtonVPN.Client.Logic.Services.Contracts;
 using ProtonVPN.Client.Logic.Users.Contracts.Messages;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Client.Settings.Contracts.Messages;
 using ProtonVPN.Common.Legacy.Abstract;
 using ProtonVPN.EntityMapping.Contracts;
 using ProtonVPN.Logging.Contracts;
@@ -581,7 +582,9 @@ public class ConnectionManagerTest
         SetupStatusMapping();
         _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
         _settings.UserId.Returns("user-alpha");
+        _settings.IsResumeInterruptedConnectionEnabled.Returns(false);
         ConnectionRequestIpcEntity request = GetConnectionRequestIpcEntity();
+        request.RetryId = Guid.NewGuid();
         request.Servers = [new VpnServerIpcEntity { Ip = "198.51.100.10", Label = "1" }];
         _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(request);
         _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
@@ -624,11 +627,15 @@ public class ConnectionManagerTest
             Status = VpnStatusIpcEntity.Connected,
             Error = VpnErrorTypeIpcEntity.None,
             EndpointIp = "198.51.100.10",
+            ConnectionRequestId = request.RetryId,
             EndpointPort = 51820,
             VpnProtocol = VpnProtocolIpcEntity.WireGuardUdp,
             Label = "1",
         };
         await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.DidNotReceive().Save(Arg.Any<MaintenanceReconnectState>());
+        _settings.IsResumeInterruptedConnectionEnabled.Returns(true);
+        manager.Receive(new SettingChangedMessage(nameof(ISettings.IsResumeInterruptedConnectionEnabled), typeof(bool), false, true));
         await manager.HandleAsync(connected);
         _interruptedConnectionStorage.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s =>
             s.Preference != null && s.Preference.PreferredServerId == "server-id" &&
@@ -637,6 +644,10 @@ public class ConnectionManagerTest
         // Connected reports for the old tunnel must not publish the pending intent.
         TaskCompletionSource refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
         _serversUpdater.UpdateOverdueLoadsAsync().Returns(refresh.Task);
+        ConnectionRequestIpcEntity nextRequest = GetConnectionRequestIpcEntity();
+        nextRequest.RetryId = Guid.NewGuid();
+        nextRequest.Servers = request.Servers;
+        _connectionRequestCreator.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(nextRequest);
         Task switching = manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new SecureCoreFeatureIntent()));
         try
         {
@@ -652,16 +663,72 @@ public class ConnectionManagerTest
         _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
         await manager.HandleAsync(GetVpnStateIpcEntity(VpnStatusIpcEntity.Connecting));
         await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
+        connected.ConnectionRequestId = nextRequest.RetryId;
+        await manager.HandleAsync(connected);
         _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
         _interruptedConnectionStorage.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s =>
             s.ConnectionIntent!.Feature!.TypeName == nameof(SecureCoreFeatureIntent)));
+        // A delayed Connected status from the superseded request cannot overwrite B,
+        // even though both attempts used exactly the same endpoint.
+        connected.ConnectionRequestId = request.RetryId;
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
+        connected.ConnectionRequestId = nextRequest.RetryId;
+        await manager.HandleAsync(connected);
+
+        // Disabling capture clears the record and subsequent status polling does not recreate it.
+        _settings.IsResumeInterruptedConnectionEnabled.Returns(false);
+        manager.Receive(new SettingChangedMessage(nameof(ISettings.IsResumeInterruptedConnectionEnabled), typeof(bool), true, false));
+        _interruptedConnectionStorage.Received(1).Clear();
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
+        _settings.IsResumeInterruptedConnectionEnabled.Returns(true);
+        manager.Receive(new SettingChangedMessage(nameof(ISettings.IsResumeInterruptedConnectionEnabled), typeof(bool), false, true));
+        _interruptedConnectionStorage.Received(3).Save(Arg.Any<MaintenanceReconnectState>());
+        _interruptedConnectionStorage.ClearReceivedCalls();
 
         await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected);
         _interruptedConnectionStorage.DidNotReceive().Clear();
         await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
         _interruptedConnectionStorage.Received(1).Clear();
         await manager.HandleAsync(connected);
-        _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
+        _interruptedConnectionStorage.DidNotReceive().Save(Arg.Any<MaintenanceReconnectState>());
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task SupersededConnectionPreparation_DoesNotDispatch(bool reconnect)
+    {
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        _vpnServiceCaller!.ClearReceivedCalls();
+
+        TaskCompletionSource<ConnectionRequestIpcEntity> delayed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConnectionRequestIpcEntity newer = GetConnectionRequestIpcEntity();
+        newer.RetryId = Guid.NewGuid();
+        if (reconnect)
+            _reconnectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(delayed.Task);
+        else
+            _connectionRequestCreator!.CreateAsync(Arg.Is<IConnectionIntent>(i => i.Feature is TorFeatureIntent)).Returns(delayed.Task);
+        _connectionRequestCreator!.CreateAsync(Arg.Is<IConnectionIntent>(i => i.Feature is SecureCoreFeatureIntent)).Returns(newer);
+
+        Task older = reconnect ? manager.ReconnectAsync(VpnTriggerDimension.Auto) :
+            manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        try
+        {
+            Assert.IsFalse(older.IsCompleted);
+            await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new SecureCoreFeatureIntent()));
+        }
+        finally
+        {
+            delayed.TrySetResult(GetConnectionRequestIpcEntity());
+            await older;
+        }
+        await _vpnServiceCaller!.Received(1).ConnectAsync(Arg.Any<ConnectionRequestIpcEntity>());
+        await _vpnServiceCaller!.Received(1).ConnectAsync(newer);
     }
 
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()

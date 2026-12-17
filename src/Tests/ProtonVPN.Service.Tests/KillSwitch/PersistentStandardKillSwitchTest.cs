@@ -530,17 +530,18 @@ public class PersistentStandardKillSwitchTest
         killSwitch.IsStandardKillSwitchArmed.Should().BeTrue();
 
         IPortMappingProtocolClient pmp = Substitute.For<IPortMappingProtocolClient>();
+        IIPv6Manager ipv6Manager = Substitute.For<IIPv6Manager>();
         VpnStateSideEffects sideEffects = new(_logger, killSwitch, Substitute.For<ISplitTunnel>(),
-            Substitute.For<IIPv6Manager>(), pmp, CreateRouteShim(pmp), _serviceSettings);
+            ipv6Manager, pmp, CreateRouteShim(pmp), _serviceSettings);
 
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
-        tunnelOrchestrator.DisconnectAsync().Returns(_ =>
+        ipv6Manager.OnVpnStatusChangedAsync(VpnStatus.Disconnected).Returns(_ =>
         {
             entered.TrySetResult();
             return release.Task;
         });
+        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
 
         IVpnEndpointCandidates candidates = Substitute.For<IVpnEndpointCandidates>();
         VpnConnectionStateMachine sm = new(_logger, Substitute.For<ILocalAgent>(),
@@ -551,11 +552,11 @@ public class PersistentStandardKillSwitchTest
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            // Both requests are queued ahead of shutdown while the supervisor is blocked in teardown.
+            // The awaited IPv6 transition callback is a supervisor checkpoint, unlike background tunnel teardown.
             sm.Connect([], new VpnConfig(new VpnConfigParameters { PreferredProtocols = [VpnProtocol.WireGuardUdp] }), default);
             sm.Reconnect();
             Task stopping = sm.DisconnectAsync(DisconnectionIntent.Unexpected);
-            stopping.IsCompleted.Should().BeFalse("service stop must wait for pending tunnel teardown");
+            stopping.IsCompleted.Should().BeFalse("service stop must wait for the pending transition");
             release.TrySetResult();
             await stopping.WaitAsync(TimeSpan.FromSeconds(5));
             candidates.DidNotReceive().Set(Arg.Any<System.Collections.Generic.IReadOnlyList<VpnHost>>());

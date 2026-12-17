@@ -36,6 +36,7 @@ public class VpnState
     public bool PortForwarding { get; }
     public ConnectionCertificate? ConnectionCertificate { get; }
     public DisconnectionIntent DisconnectionIntent { get; }
+    public Guid ConnectionRequestId { get; init; }
 
     public VpnState(VpnStatus status, VpnProtocol vpnProtocol)
         : this(status, VpnError.None, string.Empty, string.Empty, 0, vpnProtocol)
