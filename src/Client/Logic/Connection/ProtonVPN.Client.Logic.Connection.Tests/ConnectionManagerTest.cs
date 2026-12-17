@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -513,6 +513,64 @@ public class ConnectionManagerTest
         Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
         await _vpnServiceCaller!.DidNotReceive().PrepareMaintenanceShutdownAsync(
             Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+    }
+
+    [TestMethod]
+    public async Task MaintenanceShutdown_RejectsWhileConnectionRequestIsBeingBuilt()
+    {
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        TaskCompletionSource<ConnectionRequestIpcEntity> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(pending.Task);
+        ConnectionManager manager = GetConnectionManager();
+        Task connecting = manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        try
+        {
+            Assert.IsFalse(connecting.IsCompleted);
+            Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("fastpatch"));
+            Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+            await _vpnServiceCaller!.DidNotReceive().PrepareMaintenanceShutdownAsync(
+                Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            pending.TrySetResult(GetConnectionRequestIpcEntity());
+            await connecting;
+        }
+    }
+
+    [TestMethod]
+    public async Task MaintenanceShutdown_BlocksOverlappingConnectionOperations_AndReopensOnFailure()
+    {
+        TaskCompletionSource<Result<MaintenanceShutdownResponseIpcEntity>> pending =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _vpnServiceCaller!.PrepareMaintenanceShutdownAsync(Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>())
+            .Returns(pending.Task);
+        ConnectionManager manager = GetConnectionManager();
+        Task<MaintenanceShutdownResponseIpcEntity?> maintenance = manager.PrepareMaintenanceShutdownAsync("fastpatch");
+        try
+        {
+            Assert.IsTrue(manager.IsMaintenanceShutdownInProgress);
+            Assert.IsFalse(manager.IsConnectAllowed);
+            _maintenanceReconnectStorage!.ClearReceivedCalls();
+            await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+            await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
+            Assert.IsFalse(await manager.ReconnectAsync(VpnTriggerDimension.Auto));
+            Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("duplicate"));
+            _maintenanceReconnectStorage!.DidNotReceive().Clear();
+            await _vpnServiceCaller.DidNotReceive().ConnectAsync(Arg.Any<ConnectionRequestIpcEntity>());
+            await _vpnServiceCaller.DidNotReceive().DisconnectAsync(Arg.Any<DisconnectionRequestIpcEntity>());
+            await _vpnServiceCaller.Received(1).PrepareMaintenanceShutdownAsync(
+                Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            pending.TrySetResult(Result.Fail<MaintenanceShutdownResponseIpcEntity>("fixture failure"));
+            await maintenance;
+        }
+
+        Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+        await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
+        await _vpnServiceCaller.Received(1).DisconnectAsync(Arg.Any<DisconnectionRequestIpcEntity>());
     }
 
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()

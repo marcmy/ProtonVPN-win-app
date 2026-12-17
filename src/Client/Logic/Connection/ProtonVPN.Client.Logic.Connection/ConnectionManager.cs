@@ -91,6 +91,8 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     private bool _isGuestHoleActive;
     private bool _wasNetworkBlockedBeforeGuestHole;
     private volatile bool _isMaintenanceShutdownInProgress;
+    private readonly object _maintenanceOperationLock = new();
+    private int _activeConnectionOperations;
 
     private VpnStateIpcEntity? _cachedMessage;
     private IpAddressInfo? _cachedServerIpAddress;
@@ -107,7 +109,8 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     public bool IsDisconnected => ConnectionStatus == ConnectionStatus.Disconnected;
     public bool IsConnecting => ConnectionStatus == ConnectionStatus.Connecting;
     public bool IsConnected => ConnectionStatus == ConnectionStatus.Connected;
-    public bool IsConnectAllowed => _currentError != VpnErrorTypeIpcEntity.BaseFilteringEngineServiceNotRunning;
+    public bool IsConnectAllowed => !IsMaintenanceShutdownInProgress &&
+        _currentError != VpnErrorTypeIpcEntity.BaseFilteringEngineServiceNotRunning;
     public bool IsNetworkBlocked => _isNetworkBlocked;
     public bool IsTwoFactorError => !IsDisconnected && _currentError.IsTwoFactorError();
     public bool IsMobileHotspotError => _currentError == VpnErrorTypeIpcEntity.InterfaceHasForwardingEnabled;
@@ -151,6 +154,54 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         _maintenanceReconnectStorage = maintenanceReconnectStorage;
     }
 
+    // Keep ordinary operations' existing concurrency semantics, but do not allow
+    // maintenance to begin while one is in flight (including async request creation).
+    private ConnectionOperation? TryBeginConnectionOperation()
+    {
+        lock (_maintenanceOperationLock)
+        {
+            if (_isMaintenanceShutdownInProgress)
+            {
+                _logger.Warn<ConnectLog>("Connection operation ignored during maintenance shutdown.");
+                return null;
+            }
+
+            _activeConnectionOperations++;
+            return new ConnectionOperation(this);
+        }
+    }
+
+    private sealed class ConnectionOperation(ConnectionManager owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            lock (owner._maintenanceOperationLock)
+            {
+                owner._activeConnectionOperations--;
+            }
+        }
+    }
+
+    private bool TryBeginMaintenance()
+    {
+        lock (_maintenanceOperationLock)
+        {
+            if (_isMaintenanceShutdownInProgress || _activeConnectionOperations != 0 || _isGuestHoleActive)
+                return false;
+
+            _isMaintenanceShutdownInProgress = true;
+            return true;
+        }
+    }
+
+    private void EndFailedMaintenance()
+    {
+        lock (_maintenanceOperationLock)
+        {
+            _isMaintenanceShutdownInProgress = false;
+        }
+    }
+
     public Task ConnectAsync(
         VpnTriggerDimension connectionTrigger,
         IConnectionIntent? connectionIntent = null)
@@ -163,6 +214,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         IConnectionIntent? connectionIntent,
         ConnectionReconnectPreference? reconnectPreference)
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            return;
+
         if (reconnectPreference is null)
         {
             _maintenanceReconnectStorage?.Clear();
@@ -193,6 +248,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
     public async Task ConnectToGuestHoleAsync()
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            throw new GuestHoleException("Maintenance shutdown is in progress.");
+
         IOrderedEnumerable<GuestHoleServerContract> servers = (await _guestHoleServersFileStorage.GetAsync()).OrderBy(_ => Random.Shared.Next());
         if (!servers.Any())
         {
@@ -222,6 +281,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
     private async Task DisconnectFromGuestHoleAsync(DisconnectionIntent intent, VpnError error)
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            return;
+
         CurrentConnectionIntent = null;
 
         DisconnectionRequestIpcEntity request = _guestHoleDisconnectionRequestCreator.Create(error, intent);
@@ -281,6 +344,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     /// <returns>True if reconnecting. False if not.</returns>
     public async Task<bool> ReconnectAsync(VpnTriggerDimension reconnectionTrigger)
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            return false;
+
         // If there is no internet connection or the attempt to reach the guest hole servers fails,
         // we should not trigger reconnection logic, since all guest hole servers have already been tried.
         if (_isGuestHoleActive)
@@ -322,6 +389,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         DisconnectionIntent disconnectionIntent,
         VpnError vpnError = VpnError.None)
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            return;
+
         if (disconnectionIntent == DisconnectionIntent.UserRequested)
         {
             _maintenanceReconnectStorage?.Clear();
@@ -344,7 +415,12 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         string reason,
         CancellationToken cancellationToken = default)
     {
-        _isMaintenanceShutdownInProgress = true;
+        if (!TryBeginMaintenance())
+        {
+            _logger.Warn<ConnectLog>("Maintenance deferred because a connection operation is in progress.");
+            return null;
+        }
+
         bool wasActive = !IsDisconnected && !_isGuestHoleActive;
 
         try
@@ -395,12 +471,12 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
                 return response.Value;
             }
 
-            _isMaintenanceShutdownInProgress = false;
+            EndFailedMaintenance();
             return null;
         }
         catch (Exception ex)
         {
-            _isMaintenanceShutdownInProgress = false;
+            EndFailedMaintenance();
             _logger.Error<ConnectLog>("Failed to prepare maintenance shutdown with VPN service.", ex);
             return null;
         }
@@ -579,6 +655,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
     public async Task InitializeAsync(IConnectionIntent? connectionIntent)
     {
+        using ConnectionOperation? operation = TryBeginConnectionOperation();
+        if (operation is null)
+            return;
+
         CurrentConnectionIntent = connectionIntent;
 
         if (_cachedMessage is not null)
