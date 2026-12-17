@@ -14,11 +14,36 @@ internal static class Program
         try
         {
             if (args is ["--self-test"]) { SelfTests.Run(); return 0; }
-            if (args.Length == 0)
+            if (args is ["--self-test-protected"]) { ProtectedSelfTests.Run(); return 0; }
+            if (args is ["--self-test-crash-worker", var fixtureId]) { ProtectedSelfTests.CrashWorker(fixtureId); return 1; }
+            if (args is ["--install"] || args is ["--install-worker"]) return NativeInstaller.Run(args[0] == "--install-worker");
+            if (args is ["--check-install"])
+            {
+                ProtectedPaths.CheckInstall(ProtectedPaths.InstallRoot);
+                Console.WriteLine("The default install root passes the native directory permission check.");
+                return 0;
+            }
+            if (args.Length == 0 && !Console.IsInputRedirected &&
+                Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("FastPatch.payload.zip"))
+            {
+                Console.WriteLine("Experimental native Proton VPN FastPatch. Install the embedded patch? [y/N]");
+                if (string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
+                {
+                    int result;
+                    try { result = NativeInstaller.Run(worker: false); }
+                    catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
+                    Console.WriteLine("Press Enter to close.");
+                    _ = Console.ReadLine();
+                    return result;
+                }
+                return 0;
+            }
+            if (args.Length == 0 || args is ["--help"])
             {
                 Console.WriteLine("Proton VPN FastPatch Native AOT (experimental preview)");
                 Console.WriteLine("Commands: --validate [archive.zip], --plan <install-root> [archive.zip], --apply-fixture <fixture-root> [archive.zip], --self-test");
-                Console.WriteLine("The preview cannot modify an installed VPN or elevate itself.");
+                Console.WriteLine("Experimental live installation: --install (embedded payload only; protected default install root required).");
+                Console.WriteLine("Read-only permission check: --check-install; elevated recovery tests: --self-test-protected.");
                 return 0;
             }
             string command = args[0];

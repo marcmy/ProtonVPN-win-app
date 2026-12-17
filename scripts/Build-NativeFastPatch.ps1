@@ -27,7 +27,8 @@ try {
         & $exe --self-test
         if ($LASTEXITCODE -ne 0) { throw 'Native self-tests failed.' }
     } else {
-        Write-Warning 'Fixture mutation self-tests require a non-elevated process; only embedded validation was run under this token.'
+        & $exe --self-test-protected
+        if ($LASTEXITCODE -ne 0) { throw 'Protected native self-tests failed.' }
     }
     Copy-Item -LiteralPath $exe -Destination (Join-Path $output 'ProtonVPN-FastPatch-Native-Preview.exe') -Force
 } finally {

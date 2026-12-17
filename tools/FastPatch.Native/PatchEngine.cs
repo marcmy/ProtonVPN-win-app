@@ -43,7 +43,13 @@ internal static class PatchEngine
             string destination = Paths.Under(root, relative);
             bool existed = File.Exists(destination);
             if (Directory.Exists(destination)) throw new IOException($"Destination is a directory: {relative}");
-            if (existed && Hashing.Equal(Hashing.File(destination), hash)) unchanged++;
+            bool identical = false;
+            if (existed)
+            {
+                try { identical = Hashing.Equal(Hashing.File(destination), hash); }
+                catch (IOException ex) { throw new IOException($"Cannot read {relative}. {RestartManager.Describe(destination)}", ex); }
+            }
+            if (identical) unchanged++;
             else changed.Add(new(relative, destination, hash, open, existed));
             if (versionFile)
                 versionEntries.Add((JsonNode)new JsonObject { ["path"] = relative[(payload.Version.Length + 2)..], ["size"] = size, ["sha256"] = hash.ToLowerInvariant() });
