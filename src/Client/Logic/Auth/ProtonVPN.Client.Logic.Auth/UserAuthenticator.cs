@@ -357,6 +357,11 @@ public class UserAuthenticator : IUserAuthenticator,
                 ? DisconnectionIntent.UserRequested
                 : DisconnectionIntent.Unexpected;
 
+            if (reason == LogoutReason.UserAction)
+            {
+                _connectionManager.ForgetInterruptedConnection();
+            }
+
             bool shouldDisconnect = !_connectionManager.IsDisconnected ||
                 (reason == LogoutReason.UserAction &&
                  _connectionManager.IsNetworkBlocked &&

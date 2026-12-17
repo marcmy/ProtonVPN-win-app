@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -83,6 +83,10 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     private readonly IConnectionKeyManager _connectionKeyManager;
     private readonly IServersUpdater _serversUpdater;
     private readonly IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
+    private readonly IInterruptedConnectionStorage? _interruptedConnectionStorage;
+    private readonly object _interruptedConnectionLock = new();
+    private bool _suppressInterruptedConnection;
+    private string? _lastInterruptedConnectionFingerprint;
 
     private DateTime _minReconnectionDateUtc = DateTime.MinValue;
 
@@ -133,7 +137,8 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         IConnectionStatisticalEventsManager statisticalEventManager,
         IConnectionKeyManager connectionKeyManager,
         IServersUpdater serversUpdater,
-        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null)
+        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null,
+        IInterruptedConnectionStorage? interruptedConnectionStorage = null)
     {
         _logger = logger;
         _settings = settings;
@@ -152,6 +157,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         _connectionKeyManager = connectionKeyManager;
         _serversUpdater = serversUpdater;
         _maintenanceReconnectStorage = maintenanceReconnectStorage;
+        _interruptedConnectionStorage = interruptedConnectionStorage;
     }
 
     // Keep ordinary operations' existing concurrency semantics, but do not allow
@@ -234,6 +240,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         connectionIntent = ChangeConnectionIntent(connectionIntent, CreateNewIntentIfUserPlanIsFree);
 
         CurrentConnectionIntent = connectionIntent;
+        lock (_interruptedConnectionLock) { _suppressInterruptedConnection = false; }
 
         _logger.Info<ConnectTriggerLog>($"[CONNECTION_PROCESS] Connection attempt to: {connectionIntent}. Triggered by {connectionTrigger}.", stackTraceDepth: 2);
 
@@ -369,6 +376,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         connectionIntent = ChangeConnectionIntent(connectionIntent, CreateNewIntentIfUserPlanIsFree);
 
         CurrentConnectionIntent = connectionIntent;
+        lock (_interruptedConnectionLock) { _suppressInterruptedConnection = false; }
 
         _logger.Info<ConnectTriggerLog>($"[CONNECTION_PROCESS] Reconnection attempt to: {connectionIntent}. Triggered by {reconnectionTrigger}.", stackTraceDepth: 1);
 
@@ -396,6 +404,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         if (disconnectionIntent == DisconnectionIntent.UserRequested)
         {
             _maintenanceReconnectStorage?.Clear();
+            ForgetInterruptedConnection();
         }
 
         _statisticalEventManager.SetDisconnectionAttempt(disconnectionTrigger, ConnectionStatus);
@@ -550,10 +559,62 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
             }
         }
 
+        if (message.Status == VpnStatusIpcEntity.Connected && !_isGuestHoleActive && !IsMaintenanceShutdownInProgress)
+        {
+            RememberInterruptedConnection();
+        }
+
         if (message.Status != VpnStatusIpcEntity.ActionRequired ||
             message.Error.IsTwoFactorError())
         {
             SetConnectionStatus(message.Status, message.Error, isToForceStatusUpdate);
+        }
+    }
+
+    public void ForgetInterruptedConnection()
+    {
+        lock (_interruptedConnectionLock)
+        {
+            _suppressInterruptedConnection = true;
+            _lastInterruptedConnectionFingerprint = null;
+            _interruptedConnectionStorage?.Clear();
+        }
+    }
+
+    private void RememberInterruptedConnection()
+    {
+        lock (_interruptedConnectionLock)
+        {
+            if (_suppressInterruptedConnection || _interruptedConnectionStorage is null ||
+                CurrentConnectionIntent is null || CurrentConnectionDetails is not { } details)
+                return;
+
+            try
+            {
+                IConnectionIntent intent = CurrentConnectionIntent;
+                MaintenanceReconnectState state = new()
+                {
+                    ProfileId = intent is IConnectionProfile profile ? profile.Id : null,
+                    ConnectionIntent = _entityMapper.Map<IConnectionIntent, SerializableConnectionIntent>(intent),
+                    Preference = new ConnectionReconnectPreference
+                    {
+                        PreferredServerId = details.ServerId,
+                        PreferredPhysicalServerId = details.PhysicalServerId,
+                        PreferredEntryIp = details.EntryIpAddress,
+                        PreferredLabel = details.PhysicalServer.Label,
+                        PreferredProtocol = details.Protocol,
+                    },
+                };
+                if (state.ConnectionIntent is null) return;
+                string fingerprint = _settings.UserId + ":" + System.Text.Json.JsonSerializer.Serialize(state);
+                if (fingerprint == _lastInterruptedConnectionFingerprint) return;
+                _interruptedConnectionStorage.Save(state);
+                _lastInterruptedConnectionFingerprint = fingerprint;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn<ConnectLog>("Could not remember the active connection for interrupted startup recovery.", ex);
+            }
         }
     }
 

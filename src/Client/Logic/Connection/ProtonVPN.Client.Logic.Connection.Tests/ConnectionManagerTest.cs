@@ -70,6 +70,7 @@ public class ConnectionManagerTest
     private IConnectionKeyManager? _connectionKeyManager;
     private IServersUpdater _serversUpdater = null!;
     private IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
+    private IInterruptedConnectionStorage _interruptedConnectionStorage = null!;
 
     [TestInitialize]
     public void Initialize()
@@ -91,6 +92,7 @@ public class ConnectionManagerTest
         _connectionKeyManager = Substitute.For<IConnectionKeyManager>();
         _serversUpdater = Substitute.For<IServersUpdater>();
         _maintenanceReconnectStorage = Substitute.For<IMaintenanceReconnectStorage>();
+        _interruptedConnectionStorage = Substitute.For<IInterruptedConnectionStorage>();
 
         _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(GetConnectionRequestIpcEntity());
         _reconnectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(GetConnectionRequestIpcEntity());
@@ -573,6 +575,66 @@ public class ConnectionManagerTest
         await _vpnServiceCaller.Received(1).DisconnectAsync(Arg.Any<DisconnectionRequestIpcEntity>());
     }
 
+    [TestMethod]
+    public async Task InterruptedConnection_ConfirmedConnectionSurvivesUnexpectedDisconnect_ButNotUserDisconnect()
+    {
+        SetupStatusMapping();
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        _settings.UserId.Returns("user-alpha");
+        _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
+            .Returns(new SerializableConnectionIntent());
+        _entityMapper.Map<VpnProtocolIpcEntity, VpnProtocol>(VpnProtocolIpcEntity.WireGuardUdp).Returns(VpnProtocol.WireGuardUdp);
+        _serversLoader!.GetServers().Returns([new Server
+        {
+            Id = "server-id",
+            Name = "US-NY#1",
+            City = "New York",
+            State = "NY",
+            EntryCountry = "US",
+            ExitCountry = "US",
+            HostCountry = "US",
+            Domain = "example",
+            GatewayName = string.Empty,
+            StatusReference = new StatusReference(),
+            EntryLocation = new GeoLocation(),
+            ExitLocation = new GeoLocation(),
+            Servers = [new PhysicalServer
+            {
+                Id = "physical-server-id",
+                EntryIp = "198.51.100.10",
+                ExitIp = "203.0.113.10",
+                Domain = "node.example",
+                Label = "1",
+                Status = 1,
+                X25519PublicKey = string.Empty,
+                Signature = string.Empty,
+            }],
+        }]);
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        _interruptedConnectionStorage.DidNotReceive().Save(Arg.Any<MaintenanceReconnectState>());
+        VpnStateIpcEntity connected = new()
+        {
+            Status = VpnStatusIpcEntity.Connected,
+            Error = VpnErrorTypeIpcEntity.None,
+            EndpointIp = "198.51.100.10",
+            EndpointPort = 51820,
+            VpnProtocol = VpnProtocolIpcEntity.WireGuardUdp,
+            Label = "1",
+        };
+        await manager.HandleAsync(connected);
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s =>
+            s.Preference != null && s.Preference.PreferredServerId == "server-id" &&
+            s.Preference.PreferredProtocol == VpnProtocol.WireGuardUdp));
+        await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected);
+        _interruptedConnectionStorage.DidNotReceive().Clear();
+        await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
+        _interruptedConnectionStorage.Received(1).Clear();
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
+    }
+
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()
     {
         return new ConnectionRequestIpcEntity()
@@ -613,7 +675,8 @@ public class ConnectionManagerTest
             _statisticalEventManager!,
             _connectionKeyManager!,
             _serversUpdater,
-            _maintenanceReconnectStorage);
+            _maintenanceReconnectStorage,
+            _interruptedConnectionStorage);
     }
 
     private IConnectionIntent GetConnectionIntent(IFeatureIntent featureIntent)

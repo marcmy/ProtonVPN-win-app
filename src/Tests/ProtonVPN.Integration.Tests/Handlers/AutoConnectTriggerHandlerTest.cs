@@ -192,6 +192,44 @@ public class AutoConnectTriggerHandlerTest
     }
 
     [TestMethod]
+    [DataRow(false, false, false, false, false)]
+    [DataRow(false, true, false, false, false)]
+    [DataRow(false, true, true, true, false)]
+    [DataRow(true, false, true, false, true)]
+    [DataRow(true, true, false, false, true)]
+    [DataRow(true, true, true, true, false)]
+    public async Task StartupReconnect_UsesIndependentTogglesAndPrioritizesInterruptedConnection(
+        bool autoConnect, bool resume, bool hasState, bool expectResume, bool expectDefault)
+    {
+        IConnectionManager connectionManager = Substitute.For<IConnectionManager>();
+        IRecentConnectionsManager recents = Substitute.For<IRecentConnectionsManager>();
+        ISettings settings = Substitute.For<ISettings>();
+        IServersCache serversCache = Substitute.For<IServersCache>();
+        IGuestHoleManager guestHoleManager = Substitute.For<IGuestHoleManager>();
+        IUserAuthenticator authenticator = Substitute.For<IUserAuthenticator>();
+        IInterruptedConnectionStorage storage = Substitute.For<IInterruptedConnectionStorage>();
+        IEntityMapper mapper = Substitute.For<IEntityMapper>();
+        ConfigureAutoConnectPrerequisites(connectionManager, settings, serversCache, guestHoleManager, authenticator, () => false);
+        settings.IsAutoConnectEnabled.Returns(autoConnect);
+        settings.IsResumeInterruptedConnectionEnabled.Returns(resume);
+        IConnectionIntent intent = ConnectionIntent.Default;
+        recents.GetDefaultConnection().Returns(intent);
+        ConnectionReconnectPreference preference = new() { PreferredServerId = "previous-server" };
+        MaintenanceReconnectState state = new() { ConnectionIntent = new SerializableConnectionIntent(), Preference = preference };
+        storage.Load().Returns(hasState ? state : null);
+        mapper.Map<SerializableConnectionIntent, IConnectionIntent>(state.ConnectionIntent).Returns(intent);
+        AutoConnectTriggerHandler handler = new(connectionManager, recents, settings, serversCache, guestHoleManager, authenticator,
+            entityMapper: mapper, interruptedConnectionStorage: storage);
+
+        SetHandlerReady(handler);
+        handler.Receive(new RecentConnectionsChangedMessage()); // No duplicate connection attempt.
+
+        await connectionManager.Received(expectResume ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, intent, preference);
+        await connectionManager.Received(expectDefault ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, intent);
+        storage.Received(expectResume ? 0 : 1).Clear();
+    }
+
+    [TestMethod]
     public void ApplicationStoppedMessageHandler_MaintenanceExit_DoesNotStopVpnService()
     {
         IServiceManager serviceManager = Substitute.For<IServiceManager>();

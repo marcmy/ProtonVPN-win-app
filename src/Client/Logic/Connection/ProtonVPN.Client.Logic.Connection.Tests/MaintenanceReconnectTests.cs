@@ -121,6 +121,33 @@ public class MaintenanceReconnectTests
     }
 
     [TestMethod]
+    public void InterruptedConnectionStorage_IsDurableUserScopedAndIndependentOfMaintenance()
+    {
+        IStaticConfiguration config = Substitute.For<IStaticConfiguration>();
+        config.StorageFolder.Returns(_tempDir);
+        ISettings settings = Substitute.For<ISettings>();
+        settings.UserId.Returns("user-alpha");
+        ILogger logger = Substitute.For<ILogger>();
+        InterruptedConnectionStorage storage = new(logger, config, settings);
+        storage.Save(new MaintenanceReconnectState
+        {
+            CreatedAtUtc = DateTime.UtcNow.AddDays(-30),
+            ConnectionIntent = new SerializableConnectionIntent(),
+            Preference = new ConnectionReconnectPreference { PreferredServerId = "srv-1" },
+        });
+        MaintenanceReconnectStorage maintenance = new(logger, config, settings);
+        Assert.IsNull(maintenance.Load());
+        maintenance.Clear();
+        InterruptedConnectionStorage restarted = new(logger, config, settings);
+        Assert.AreEqual("srv-1", restarted.Load()?.Preference?.PreferredServerId);
+        settings.UserId.Returns("user-beta");
+        Assert.IsNull(restarted.Load());
+        settings.UserId.Returns("user-alpha");
+        restarted.Clear();
+        Assert.IsNull(new InterruptedConnectionStorage(logger, config, settings).Load());
+    }
+
+    [TestMethod]
     public void MaintenanceReconnectStorage_UnavailableStorageFailsExplicitly()
     {
         IStaticConfiguration config = Substitute.For<IStaticConfiguration>();

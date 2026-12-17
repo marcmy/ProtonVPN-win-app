@@ -44,7 +44,8 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
     private readonly IStaticConfiguration _staticConfiguration;
     private readonly ISettings _settings;
     private readonly Func<DateTime> _utcNowProvider;
-    private readonly TimeSpan _maxAge;
+    private readonly TimeSpan? _maxAge;
+    private readonly string _filePrefix;
     private readonly object _fileLock = new();
 
     public MaintenanceReconnectStorage(
@@ -61,12 +62,19 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         ISettings settings,
         Func<DateTime> utcNowProvider,
         TimeSpan maxAge)
+        : this(logger, staticConfiguration, settings, utcNowProvider, maxAge, "MaintenanceReconnect")
+    {
+    }
+
+    protected MaintenanceReconnectStorage(ILogger logger, IStaticConfiguration staticConfiguration, ISettings settings,
+        Func<DateTime> utcNowProvider, TimeSpan? maxAge, string filePrefix)
     {
         _logger = logger;
         _staticConfiguration = staticConfiguration;
         _settings = settings;
         _utcNowProvider = utcNowProvider;
         _maxAge = maxAge;
+        _filePrefix = filePrefix;
     }
 
     public void Save(MaintenanceReconnectState state)
@@ -136,8 +144,8 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
 
                 DateTime now = _utcNowProvider();
                 if (state.CreatedAtUtc == default ||
-                    now - state.CreatedAtUtc > _maxAge ||
-                    state.CreatedAtUtc - now > TimeSpan.FromMinutes(5))
+                    (_maxAge.HasValue && (now - state.CreatedAtUtc > _maxAge.Value ||
+                    state.CreatedAtUtc - now > TimeSpan.FromMinutes(5))))
                 {
                     _logger.Info<ConnectLog>("Discarding expired maintenance reconnect state.");
                     DeleteFileQuietly(path);
@@ -177,7 +185,7 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
 
         byte[] hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(userId));
         string userHash = Convert.ToHexString(hashBytes)[..16].ToLowerInvariant();
-        return Path.Combine(_staticConfiguration.StorageFolder, $"MaintenanceReconnect.{userHash}.json");
+        return Path.Combine(_staticConfiguration.StorageFolder, $"{_filePrefix}.{userHash}.json");
     }
 
     private static void DeleteFileQuietly(string path)
