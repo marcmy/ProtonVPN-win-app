@@ -46,6 +46,34 @@ internal static class SelfTests
         using var wrongParent = new ProgressRelay();
         Reject(() => { using var _ = ProgressRelay.Connect(wrongParent.Name, int.MaxValue.ToString()); },
             "Unexpected progress receiver PID");
+
+        using var rejectedParent = new ProgressRelay();
+        using (TextWriter discarded = ProgressRelay.ConnectOrDiscard(rejectedParent.Name, int.MaxValue.ToString()))
+            Check(ReferenceEquals(discarded, TextWriter.Null), "An unverified receiver must disable presentation, not installation.");
+        using (TextWriter unavailable = ProgressRelay.ConnectOrDiscard("unavailable", Environment.ProcessId.ToString()))
+            Check(ReferenceEquals(unavailable, TextWriter.Null), "A missing relay must not abort installation.");
+
+        TaskCompletionSource stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Check(!ProgressRelay.TryDrain(stalled.Task, TimeSpan.FromMilliseconds(30)) && !stalled.Task.IsCompleted,
+            "Stalled progress drain must return without waiting on the output sink.");
+        stalled.TrySetResult();
+
+        if (ProtectedPaths.Elevated())
+        {
+            // The creator ACE belongs to a different SID, so this client must use
+            // the administrator ACE rather than the original user's FullControl.
+            Console.WriteLine("Testing administrator-only progress pipe creation.");
+            using var adminRelay = new ProgressRelay(new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.LocalServiceSid, null));
+            using var adminOutput = new StringWriter();
+            using var adminTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Task adminReceive = adminRelay.ReceiveAsync(Environment.ProcessId, adminOutput, adminTimeout.Token);
+            Console.WriteLine("Testing administrator-only progress pipe connection.");
+            using (TextWriter adminWriter = ProgressRelay.Connect(adminRelay.Name, Environment.ProcessId.ToString()))
+                adminWriter.WriteLine("Administrator ACE");
+            adminReceive.GetAwaiter().GetResult();
+            Check(adminOutput.ToString().Trim() == "Administrator ACE", "Administrator-only pipe access failed.");
+        }
     }
 
     // Runs in both --self-test (unelevated) and --self-test-protected (elevated CI) so no unit tests are skipped on admin runners.

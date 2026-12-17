@@ -29,6 +29,8 @@ using ProtonVPN.Client.Logic.Connection.Contracts.GuestHole;
 using ProtonVPN.Client.Logic.Connection.Contracts.Messages;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents;
+using ProtonVPN.Client.Logic.Connection.Contracts.Models.Intents.Locations.Countries;
+using ProtonVPN.Client.Logic.Profiles.Contracts.Models;
 using ProtonVPN.Client.Logic.Connection.Contracts.SerializableEntities.Intents;
 using ProtonVPN.Client.Logic.Profiles.Contracts;
 using ProtonVPN.Client.Logic.Recents.Contracts;
@@ -212,21 +214,60 @@ public class AutoConnectTriggerHandlerTest
         ConfigureAutoConnectPrerequisites(connectionManager, settings, serversCache, guestHoleManager, authenticator, () => false);
         settings.IsAutoConnectEnabled.Returns(autoConnect);
         settings.IsResumeInterruptedConnectionEnabled.Returns(resume);
-        IConnectionIntent intent = ConnectionIntent.Default;
-        recents.GetDefaultConnection().Returns(intent);
+        IConnectionIntent defaultIntent = ConnectionIntent.Default;
+        IConnectionIntent restoredIntent = new ConnectionIntent(SingleCountryLocationIntent.From("CH"));
+        recents.GetDefaultConnection().Returns(defaultIntent);
         ConnectionReconnectPreference preference = new() { PreferredServerId = "previous-server" };
         MaintenanceReconnectState state = new() { ConnectionIntent = new SerializableConnectionIntent(), Preference = preference };
         storage.Load().Returns(hasState ? state : null);
-        mapper.Map<SerializableConnectionIntent, IConnectionIntent>(state.ConnectionIntent).Returns(intent);
+        mapper.Map<SerializableConnectionIntent, IConnectionIntent>(state.ConnectionIntent).Returns(restoredIntent);
         AutoConnectTriggerHandler handler = new(connectionManager, recents, settings, serversCache, guestHoleManager, authenticator,
             entityMapper: mapper, interruptedConnectionStorage: storage);
 
         SetHandlerReady(handler);
         handler.Receive(new RecentConnectionsChangedMessage()); // No duplicate connection attempt.
 
-        await connectionManager.Received(expectResume ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, intent, preference);
-        await connectionManager.Received(expectDefault ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, intent);
+        await connectionManager.Received(expectResume ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, restoredIntent, preference);
+        await connectionManager.Received(expectDefault ? 1 : 0).ConnectAsync(VpnTriggerDimension.Auto, defaultIntent);
+        await connectionManager.DidNotReceive().ConnectAsync(VpnTriggerDimension.Auto, defaultIntent, Arg.Any<ConnectionReconnectPreference?>());
         storage.Received(expectResume ? 0 : 1).Clear();
+    }
+
+    [TestMethod]
+    [DataRow("US", true)]
+    [DataRow("CH", false)]
+    public async Task StartupReconnect_ProfileChangesInvalidateOldEndpoint(string currentCountry, bool keepPreference)
+    {
+        IConnectionManager manager = Substitute.For<IConnectionManager>();
+        IRecentConnectionsManager recents = Substitute.For<IRecentConnectionsManager>();
+        ISettings settings = Substitute.For<ISettings>();
+        IServersCache servers = Substitute.For<IServersCache>();
+        IGuestHoleManager guestHole = Substitute.For<IGuestHoleManager>();
+        IUserAuthenticator auth = Substitute.For<IUserAuthenticator>();
+        IInterruptedConnectionStorage storage = Substitute.For<IInterruptedConnectionStorage>();
+        IProfilesManager profiles = Substitute.For<IProfilesManager>();
+        IEntityMapper mapper = Substitute.For<IEntityMapper>();
+        ConfigureAutoConnectPrerequisites(manager, settings, servers, guestHole, auth, () => false);
+        settings.IsAutoConnectEnabled.Returns(false);
+        settings.IsResumeInterruptedConnectionEnabled.Returns(true);
+        IConnectionProfile profile = new ConnectionProfile(SingleCountryLocationIntent.From(currentCountry));
+        IConnectionIntent saved = new ConnectionIntent(SingleCountryLocationIntent.From("US"));
+        ConnectionReconnectPreference preference = new() { PreferredServerId = "old-US-server" };
+        MaintenanceReconnectState state = new()
+        {
+            ProfileId = profile.Id,
+            ConnectionIntent = new SerializableConnectionIntent(),
+            Preference = preference,
+        };
+        storage.Load().Returns(state);
+        profiles.GetById(profile.Id).Returns(profile);
+        mapper.Map<SerializableConnectionIntent, IConnectionIntent>(state.ConnectionIntent).Returns(saved);
+        AutoConnectTriggerHandler handler = new(manager, recents, settings, servers, guestHole, auth,
+            profilesManager: profiles, entityMapper: mapper, interruptedConnectionStorage: storage);
+
+        SetHandlerReady(handler);
+
+        await manager.Received(1).ConnectAsync(VpnTriggerDimension.Auto, profile, keepPreference ? preference : null);
     }
 
     [TestMethod]

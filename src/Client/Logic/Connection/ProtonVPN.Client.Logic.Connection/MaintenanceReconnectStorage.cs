@@ -46,7 +46,7 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
     private readonly Func<DateTime> _utcNowProvider;
     private readonly TimeSpan? _maxAge;
     private readonly string _filePrefix;
-    private readonly object _fileLock = new();
+    protected object FileLock { get; } = new();
 
     public MaintenanceReconnectStorage(
         ILogger logger,
@@ -77,9 +77,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         _filePrefix = filePrefix;
     }
 
-    public void Save(MaintenanceReconnectState state)
+    public virtual void Save(MaintenanceReconnectState state)
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (string.IsNullOrEmpty(path))
@@ -122,9 +122,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    public MaintenanceReconnectState? Load()
+    public virtual MaintenanceReconnectState? Load()
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -163,9 +163,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    public void Clear()
+    public virtual void Clear()
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (!string.IsNullOrEmpty(path))
@@ -175,7 +175,7 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    private string? GetFilePath()
+    protected string? GetFilePath()
     {
         string? userId = _settings.UserId;
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(_staticConfiguration.StorageFolder))

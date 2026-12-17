@@ -64,6 +64,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     private Task? _disconnectTask;
     private readonly object _shutdownLock = new();
     private Task? _shutdownTask;
+    private bool _shutdownPending; // Guarded by _sessionStateLock.
     private bool _connectionCredentialsMonitorStarted;
     private long _connectionCredentialsSubscribedVersion;
     private bool _hasPortForwardingError;
@@ -187,8 +188,12 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
             if (_shutdownTask is not null)
                 return _shutdownTask;
 
-            // Interrupt a potentially slow active connection, but let already queued
-            // disconnect requests finish in order before stopping the supervisor.
+            // Close the session-renewal gate before cancelling the current session.
+            // Accepted disconnect requests still finish in queue order.
+            lock (_sessionStateLock)
+            {
+                _shutdownPending = true;
+            }
             CancelSession();
             TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _shutdownTask = completion.Task;
@@ -276,11 +281,16 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         }
     }
 
-    private void ResetSessionContext()
+    private bool TryResetSessionContext()
     {
         CancellationTokenSource previousSessionCts;
         lock (_sessionStateLock)
         {
+            if (_shutdownPending)
+            {
+                return false;
+            }
+
             previousSessionCts = _sessionCts;
             _sessionCts = new();
 
@@ -291,6 +301,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
 
         previousSessionCts.Cancel();
         previousSessionCts.Dispose();
+        return true;
     }
 
     private void StartMonitoringCredentialsUpdates()

@@ -148,6 +148,35 @@ public class MaintenanceReconnectTests
     }
 
     [TestMethod]
+    public void InterruptedConnectionStorage_LockedRecordIsDurablyCancelled_AndNewConnectionReplacesIt()
+    {
+        IStaticConfiguration config = Substitute.For<IStaticConfiguration>();
+        config.StorageFolder.Returns(_tempDir);
+        ISettings settings = Substitute.For<ISettings>();
+        settings.UserId.Returns("user-alpha");
+        ILogger logger = Substitute.For<ILogger>();
+        InterruptedConnectionStorage storage = new(logger, config, settings);
+        MaintenanceReconnectState state = new()
+        {
+            ConnectionIntent = new SerializableConnectionIntent(),
+            Preference = new ConnectionReconnectPreference { PreferredServerId = "srv-1" },
+        };
+        storage.Save(state);
+        string file = Directory.GetFiles(_tempDir, "InterruptedConnection.*.json").Single();
+        using (FileStream locked = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            storage.Clear();
+            Assert.IsTrue(File.Exists(file), "The fixture must deny deletion.");
+            Assert.IsNull(new InterruptedConnectionStorage(logger, config, settings).Load());
+        }
+
+        storage.Save(state);
+        Assert.AreEqual("srv-1", new InterruptedConnectionStorage(logger, config, settings).Load()?.Preference?.PreferredServerId);
+        storage.Clear();
+        Assert.IsNull(new InterruptedConnectionStorage(logger, config, settings).Load());
+    }
+
+    [TestMethod]
     public void MaintenanceReconnectStorage_UnavailableStorageFailsExplicitly()
     {
         IStaticConfiguration config = Substitute.For<IStaticConfiguration>();

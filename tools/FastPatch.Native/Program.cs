@@ -34,7 +34,7 @@ internal static class Program
             if (args is ["--install-worker-relay", var pipeName, var parentPid])
             {
                 if (!ProtectedPaths.Elevated()) throw new UnauthorizedAccessException("The installer worker requires elevation.");
-                using var relay = ProgressRelay.Connect(pipeName, parentPid);
+                using var relay = ProgressRelay.ConnectOrDiscard(pipeName, parentPid);
                 var oldOut = Console.Out;
                 var oldError = Console.Error;
                 try
@@ -81,8 +81,11 @@ internal static class Program
                 int result;
                 try { result = NativeInstaller.Run(worker: false, interactive: true); }
                 catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
-                Console.WriteLine("Press Enter to close.");
-                _ = Console.ReadLine();
+                if (!NativeInstaller.ProgressOutputStalled)
+                {
+                    Console.WriteLine("Press Enter to close.");
+                    _ = Console.ReadLine();
+                }
                 return result;
             }
             if (args.Length == 0 || args is ["--help"])

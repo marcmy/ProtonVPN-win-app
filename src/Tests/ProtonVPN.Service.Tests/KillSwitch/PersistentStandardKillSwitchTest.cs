@@ -29,6 +29,7 @@ using NSubstitute;
 using ProtonVPN.Common.Core.Dns;
 using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Common.Legacy.KillSwitch;
+using ProtonVPN.Common.Legacy.Vpn;
 using ProtonVPN.Configurations.Contracts;
 using ProtonVPN.Configurations.Contracts.Entities;
 using ProtonVPN.EntityMapping.Contracts;
@@ -541,18 +542,23 @@ public class PersistentStandardKillSwitchTest
             return release.Task;
         });
 
+        IVpnEndpointCandidates candidates = Substitute.For<IVpnEndpointCandidates>();
         VpnConnectionStateMachine sm = new(_logger, Substitute.For<ILocalAgent>(),
             Substitute.For<ILocalAgentTlsCredentialsCache>(), Substitute.For<ILocalAgentEventReceiver>(),
-            Substitute.For<IVpnEndpointCandidates>(), Substitute.For<IConnectionProbe>(), tunnelOrchestrator, sideEffects);
+            candidates, Substitute.For<IConnectionProbe>(), tunnelOrchestrator, sideEffects);
 
         sm.Disconnect(VpnError.None, DisconnectionIntent.UserRequested);
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Both requests are queued ahead of shutdown while the supervisor is blocked in teardown.
+            sm.Connect([], new VpnConfig(new VpnConfigParameters { PreferredProtocols = [VpnProtocol.WireGuardUdp] }), default);
+            sm.Reconnect();
             Task stopping = sm.DisconnectAsync(DisconnectionIntent.Unexpected);
             stopping.IsCompleted.Should().BeFalse("service stop must wait for pending tunnel teardown");
             release.TrySetResult();
             await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            candidates.DidNotReceive().Set(Arg.Any<System.Collections.Generic.IReadOnlyList<VpnHost>>());
             killSwitch.IsStandardKillSwitchArmed.Should().BeFalse();
             _stateStorage.Load().Should().Be(StandardKillSwitchState.Disarmed);
             _ipFilter.Permanent.GetFilterCount().Should().Be(0);

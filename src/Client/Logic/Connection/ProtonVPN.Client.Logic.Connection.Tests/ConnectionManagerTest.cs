@@ -581,8 +581,14 @@ public class ConnectionManagerTest
         SetupStatusMapping();
         _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
         _settings.UserId.Returns("user-alpha");
+        ConnectionRequestIpcEntity request = GetConnectionRequestIpcEntity();
+        request.Servers = [new VpnServerIpcEntity { Ip = "198.51.100.10", Label = "1" }];
+        _connectionRequestCreator!.CreateAsync(Arg.Any<IConnectionIntent>()).Returns(request);
         _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
-            .Returns(new SerializableConnectionIntent());
+            .Returns(call => new SerializableConnectionIntent
+            {
+                Feature = new SerializableFeatureIntent { TypeName = call.Arg<IConnectionIntent>().Feature?.GetType().Name },
+            });
         _entityMapper.Map<VpnProtocolIpcEntity, VpnProtocol>(VpnProtocolIpcEntity.WireGuardUdp).Returns(VpnProtocol.WireGuardUdp);
         _serversLoader!.GetServers().Returns([new Server
         {
@@ -627,12 +633,35 @@ public class ConnectionManagerTest
         _interruptedConnectionStorage.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s =>
             s.Preference != null && s.Preference.PreferredServerId == "server-id" &&
             s.Preference.PreferredProtocol == VpnProtocol.WireGuardUdp));
+        // A switch may spend time refreshing loads and building its request. Periodic
+        // Connected reports for the old tunnel must not publish the pending intent.
+        TaskCompletionSource refresh = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _serversUpdater.UpdateOverdueLoadsAsync().Returns(refresh.Task);
+        Task switching = manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new SecureCoreFeatureIntent()));
+        try
+        {
+            await manager.HandleAsync(connected);
+            _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
+        }
+        finally
+        {
+            refresh.TrySetResult();
+            await switching;
+        }
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
+        await manager.HandleAsync(GetVpnStateIpcEntity(VpnStatusIpcEntity.Connecting));
+        await manager.HandleAsync(connected);
+        _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
+        _interruptedConnectionStorage.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s =>
+            s.ConnectionIntent!.Feature!.TypeName == nameof(SecureCoreFeatureIntent)));
+
         await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected);
         _interruptedConnectionStorage.DidNotReceive().Clear();
         await manager.DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.UserRequested);
         _interruptedConnectionStorage.Received(1).Clear();
         await manager.HandleAsync(connected);
-        _interruptedConnectionStorage.Received(1).Save(Arg.Any<MaintenanceReconnectState>());
+        _interruptedConnectionStorage.Received(2).Save(Arg.Any<MaintenanceReconnectState>());
     }
 
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()

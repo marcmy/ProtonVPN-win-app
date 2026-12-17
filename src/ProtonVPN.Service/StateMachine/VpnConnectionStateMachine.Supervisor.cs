@@ -154,7 +154,10 @@ internal sealed partial class VpnConnectionStateMachine
 
     private async Task ProcessConnectRequestAsync(ConnectRequestMessage message)
     {
-        ResetSessionContext();
+        if (!TryResetSessionContext())
+        {
+            return;
+        }
 
         CancellationToken sessionToken = GetSessionToken();
 

@@ -16,21 +16,42 @@ internal sealed class ProgressRelay : IDisposable
     private readonly NamedPipeServerStream pipe;
     public string Name { get; } = Prefix + Guid.NewGuid().ToString("N");
 
-    public ProgressRelay()
+    public ProgressRelay() : this(GetCurrentUserSid()) { }
+
+    private static SecurityIdentifier GetCurrentUserSid()
     {
         using var identity = WindowsIdentity.GetCurrent();
+        return identity.User ?? throw new IOException("Missing user SID.");
+    }
+
+    internal ProgressRelay(SecurityIdentifier creatorSid)
+    {
+        SecurityIdentifier currentSid = GetCurrentUserSid();
+        pipe = NamedPipeServerStreamAcl.Create(Name, PipeDirection.In, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 8192, 0, CreateSecurity(currentSid), HandleInheritability.None, creatorSid.Equals(currentSid) ? 0 : PipeAccessRights.ChangePermissions);
+
+        // The test-only alternate creator SID must be applied after opening the server
+        // handle: the current process still needs permission to create the read end.
+        if (!creatorSid.Equals(currentSid))
+        {
+            try { pipe.SetAccessControl(CreateSecurity(creatorSid)); }
+            catch { pipe.Dispose(); throw; }
+        }
+    }
+
+    private static PipeSecurity CreateSecurity(SecurityIdentifier creatorSid)
+    {
         var security = new PipeSecurity();
         security.SetAccessRuleProtection(true, false);
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));
-        security.AddAccessRule(new PipeAccessRule(identity.User ?? throw new IOException("Missing user SID."),
+        security.AddAccessRule(new PipeAccessRule(creatorSid,
             PipeAccessRights.FullControl, AccessControlType.Allow));
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
-            PipeAccessRights.Write | PipeAccessRights.ReadPermissions, AccessControlType.Allow));
+            PipeAccessRights.Write | PipeAccessRights.ReadPermissions | PipeAccessRights.ReadAttributes, AccessControlType.Allow));
         security.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
             PipeAccessRights.FullControl, AccessControlType.Allow));
-        pipe = NamedPipeServerStreamAcl.Create(Name, PipeDirection.In, 1, PipeTransmissionMode.Byte,
-            PipeOptions.Asynchronous | PipeOptions.FirstPipeInstance, 8192, 0, security);
+        return security;
     }
 
     public async Task ReceiveAsync(int expectedPid, TextWriter output, CancellationToken token)
@@ -54,8 +75,10 @@ internal sealed class ProgressRelay : IDisposable
             !Guid.TryParseExact(name[Prefix.Length..], "N", out _) ||
             !uint.TryParse(parentPid, out uint expectedPid) || expectedPid == 0)
             throw new ArgumentException("Invalid FastPatch progress endpoint.");
-        var client = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.Asynchronous,
-            TokenImpersonationLevel.Identification);
+        // Request individual rights matching the administrator ACE instead of GENERIC_WRITE,
+        // which also requests FILE_CREATE_PIPE_INSTANCE.
+        var client = new NamedPipeClientStream(".", name, PipeAccessRights.Write | PipeAccessRights.ReadPermissions |
+            PipeAccessRights.Synchronize | PipeAccessRights.ReadAttributes, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
         try
         {
             client.Connect(5000);
@@ -65,6 +88,25 @@ internal sealed class ProgressRelay : IDisposable
             return new BestEffortWriter(client);
         }
         catch { client.Dispose(); throw; }
+    }
+
+    internal static bool TryDrain(Task receive, TimeSpan timeout)
+    {
+        try { receive.WaitAsync(timeout).GetAwaiter().GetResult(); return true; }
+        catch (Exception) { return false; }
+    }
+
+    public static ProgressRelay? TryCreate()
+    {
+        try { return new ProgressRelay(); }
+        catch (Exception) { return null; }
+    }
+
+    public static TextWriter ConnectOrDiscard(string name, string parentPid)
+    {
+        // Never send data to an unverified peer. Failure only disables presentation.
+        try { return Connect(name, parentPid); }
+        catch (Exception) { return TextWriter.Null; }
     }
 
     // A disconnected or stalled terminal must not stop a privileged transaction or its log.
