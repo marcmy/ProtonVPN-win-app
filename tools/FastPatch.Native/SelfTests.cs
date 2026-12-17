@@ -213,6 +213,13 @@ internal static class SelfTests
             Check(!liveProbe.IsVerified, "Failed WFP query must never report IsVerified=true.");
         }
 
+        Check(WindowsMaintenanceTransport.ReadBoundedResponseAsync(new StringReader("fixture\r\n"), default)
+            .GetAwaiter().GetResult() == "fixture\r", "Bounded maintenance response parsing failed.");
+        Reject(() => WindowsMaintenanceTransport.ReadBoundedResponseAsync(new StringReader("incomplete"), default)
+            .GetAwaiter().GetResult(), "Incomplete pipe acknowledgement");
+        Reject(() => WindowsMaintenanceTransport.ReadBoundedResponseAsync(new StringReader(new string('x', 8192) + "\n"), default)
+            .GetAwaiter().GetResult(), "Oversized pipe acknowledgement");
+
         // Coordinator: active Standard KS with verified service + live WFP succeeds and marks tunnel torn down
         var verifiedCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
@@ -286,7 +293,13 @@ internal static class SelfTests
         Check(disappearedService.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
             "Service disappearing during maintenance must not be treated as disarmed.");
 
-        // Coordinator: unexpected SCM control failure must abort fail-closed
+        var disappearedProtectedService = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport([], new(false, false, false, false, "", false, null),
+                ServiceControlOutcome.ServiceNotRunning), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        Check(disappearedProtectedService.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
+            "Existing persistent rules do not prove that a disappearing service is safely reserved.");
+
+        // Coordinator: unexpected service request failure must abort fail-closed
         var failedControlCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
                 sessions: [],

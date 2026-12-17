@@ -60,6 +60,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
     internal static MaintenanceHandshakeResult RequestPipe(string pipeName, string expectedImage, int sessionId, string command, string reason)
     {
+        bool connected = false;
         try
         {
             // TokenImpersonationLevel.Identification prevents the unelevated client from impersonating this elevated worker.
@@ -71,6 +72,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 TokenImpersonationLevel.Identification);
 
             client.Connect(PipeConnectTimeoutMs);
+            connected = true;
 
             // Bind the pipe endpoint to the authentic ProtonVPN.Client.exe binary in the target
             // installation directory so a same-user process cannot squat the pipe and spoof responses.
@@ -94,12 +96,13 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 ["reason"] = reason,
             };
 
-            using var writer = new StreamWriter(client, new UTF8Encoding(false), 1024, leaveOpen: true) { AutoFlush = true };
+            using var writer = new StreamWriter(client, new UTF8Encoding(false), 1024, leaveOpen: true);
             using var reader = new StreamReader(client, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, 1024, leaveOpen: true);
             using var cts = new CancellationTokenSource(PipeReadTimeoutMs);
 
-            writer.WriteLineAsync(payload.ToJsonString()).WaitAsync(cts.Token).GetAwaiter().GetResult();
-            string? line = reader.ReadLineAsync(cts.Token).AsTask().GetAwaiter().GetResult();
+            writer.WriteLineAsync(payload.ToJsonString().AsMemory(), cts.Token).GetAwaiter().GetResult();
+            writer.FlushAsync(cts.Token).GetAwaiter().GetResult();
+            string line = ReadBoundedResponseAsync(reader, cts.Token).GetAwaiter().GetResult();
             if (string.IsNullOrWhiteSpace(line))
             {
                 return new MaintenanceHandshakeResult(
@@ -127,7 +130,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
             return ParseResponse(response);
         }
-        catch (TimeoutException)
+        catch (TimeoutException) when (!connected)
         {
             return new MaintenanceHandshakeResult(
                 PipeAvailable: false,
@@ -138,7 +141,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 IsPersistentProtectionVerified: false,
                 Error: $"Maintenance pipe '{pipeName}' was not found (legacy client or pipe unavailable).");
         }
-        catch (FileNotFoundException)
+        catch (FileNotFoundException) when (!connected)
         {
             return new MaintenanceHandshakeResult(
                 PipeAvailable: false,
@@ -160,6 +163,19 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 IsPersistentProtectionVerified: false,
                 Error: ex.Message);
         }
+    }
+
+    internal static async Task<string> ReadBoundedResponseAsync(TextReader reader, CancellationToken cancellationToken)
+    {
+        char[] buffer = new char[8192];
+        for (int length = 0; length < buffer.Length; length++)
+        {
+            if (await reader.ReadAsync(buffer.AsMemory(length, 1), cancellationToken).ConfigureAwait(false) != 1)
+                throw new IOException("Incomplete maintenance response.");
+            if (buffer[length] == '\n')
+                return new string(buffer, 0, length);
+        }
+        throw new IOException("Maintenance response exceeds the size limit.");
     }
 
     internal static MaintenanceHandshakeResult ParseResponse(JsonObject response)
@@ -325,8 +341,7 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
 
         WfpVerificationResult fallbackWfp = wfpVerifier.VerifyProtonPersistentBlock();
         // A service disappearing during negotiation is not an intentional disconnect.
-        if ((mainServiceRunning || sessions.Length > 0 || runningServices.Count > 0) &&
-            (!fallbackWfp.QuerySucceeded || !fallbackWfp.IsVerified))
+        if (mainServiceRunning || sessions.Length > 0 || runningServices.Count > 0 || !fallbackWfp.QuerySucceeded)
             return new(true, "VPN state changed or could not be established during maintenance. Open Proton VPN and retry.",
                 false, false, false, false, false, "Unverified VPN maintenance state.");
         return new MaintenancePreparationResult(

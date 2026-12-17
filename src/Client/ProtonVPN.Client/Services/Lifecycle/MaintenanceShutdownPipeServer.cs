@@ -161,22 +161,20 @@ public sealed class MaintenanceShutdownPipeServer : IHandler,
     private async Task<bool> HandleClientConnectionAsync(NamedPipeServerStream server, CancellationToken cancellationToken)
     {
         using StreamReader reader = new(server, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 1024, leaveOpen: true);
-        using StreamWriter writer = new(server, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), bufferSize: 1024, leaveOpen: true)
-        {
-            AutoFlush = true,
-        };
+        // Responses are written directly to the pipe with cancellation, so disposing
+        // a buffered writer cannot attempt a second, synchronous flush on failure.
 
         using CancellationTokenSource requestCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         requestCts.CancelAfter(TimeSpan.FromSeconds(20));
 
-        string? line = await reader.ReadLineAsync(requestCts.Token).ConfigureAwait(false);
+        string line = await ReadBoundedRequestAsync(reader, requestCts.Token).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(line))
         {
-            await WriteResponseAsync(writer, new MaintenancePipeResponse
+            await WriteResponseAsync(server, new MaintenancePipeResponse
             {
                 Accepted = false,
                 Error = "Empty maintenance request.",
-            }).ConfigureAwait(false);
+            }, requestCts.Token).ConfigureAwait(false);
             return false;
         }
 
@@ -187,21 +185,21 @@ public sealed class MaintenanceShutdownPipeServer : IHandler,
         }
         catch (JsonException ex)
         {
-            await WriteResponseAsync(writer, new MaintenancePipeResponse
+            await WriteResponseAsync(server, new MaintenancePipeResponse
             {
                 Accepted = false,
                 Error = $"Malformed maintenance request: {ex.Message}",
-            }).ConfigureAwait(false);
+            }, requestCts.Token).ConfigureAwait(false);
             return false;
         }
 
         if (request is null || !string.Equals(request.Command, COMMAND_PREPARE_MAINTENANCE_SHUTDOWN, StringComparison.OrdinalIgnoreCase))
         {
-            await WriteResponseAsync(writer, new MaintenancePipeResponse
+            await WriteResponseAsync(server, new MaintenancePipeResponse
             {
                 Accepted = false,
                 Error = $"Unsupported maintenance command '{request?.Command}'.",
-            }).ConfigureAwait(false);
+            }, requestCts.Token).ConfigureAwait(false);
             return false;
         }
 
@@ -213,11 +211,11 @@ public sealed class MaintenanceShutdownPipeServer : IHandler,
 
         if (serviceResponse is null)
         {
-            await WriteResponseAsync(writer, new MaintenancePipeResponse
+            await WriteResponseAsync(server, new MaintenancePipeResponse
             {
                 Accepted = false,
                 Error = "VPN service did not confirm maintenance shutdown.",
-            }).ConfigureAwait(false);
+            }, requestCts.Token).ConfigureAwait(false);
             return false;
         }
 
@@ -230,21 +228,54 @@ public sealed class MaintenanceShutdownPipeServer : IHandler,
             IsPersistentProtectionVerified = serviceResponse.IsPersistentProtectionVerified,
         };
 
-        await WriteResponseAsync(writer, pipeResponse).ConfigureAwait(false);
-        server.WaitForPipeDrain();
+        // Once the service has accepted maintenance, the client must exit even if the
+        // installer dies before reading the acknowledgement. Its durable reconnect state
+        // is already saved. Recovery can release the service reservation and restart us.
+        // WaitForPipeDrain is synchronous and has no cancellation or timeout.
+        try
+        {
+            await WriteResponseAsync(server, pipeResponse, requestCts.Token).ConfigureAwait(false);
+            // Allow the worker to consume the response before closing the server end.
+            // EOF is the normal acknowledgement; timeout is harmless after preparation.
+            using CancellationTokenSource drainDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            drainDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            _ = await reader.ReadAsync(new char[1].AsMemory(), drainDeadline.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warn<AppLog>($"Maintenance was accepted but acknowledgement delivery failed: {ex.Message}");
+        }
         return true;
     }
 
-    private static async Task WriteResponseAsync(StreamWriter writer, MaintenancePipeResponse response)
+    private static async Task<string> ReadBoundedRequestAsync(TextReader reader, CancellationToken cancellationToken)
     {
-        string json = JsonSerializer.Serialize(response, _jsonOptions);
-        await writer.WriteLineAsync(json).ConfigureAwait(false);
-        await writer.FlushAsync().ConfigureAwait(false);
+        char[] buffer = new char[2048];
+        for (int length = 0; length < buffer.Length; length++)
+        {
+            if (await reader.ReadAsync(buffer.AsMemory(length, 1), cancellationToken).ConfigureAwait(false) != 1)
+                throw new IOException("Incomplete maintenance request.");
+            if (buffer[length] == '\n')
+                return new string(buffer, 0, length);
+        }
+        throw new IOException("Maintenance request exceeds the size limit.");
+    }
+
+    private static async Task WriteResponseAsync(Stream pipe, MaintenancePipeResponse response, CancellationToken cancellationToken)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(response, _jsonOptions) + "\n");
+        await pipe.WriteAsync(bytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+        await pipe.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal static PipeSecurity CreateAdminOnlyPipeSecurity()
     {
         PipeSecurity security = new();
+        security.SetAccessRuleProtection(true, false);
+        security.AddAccessRule(new PipeAccessRule(
+            new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
+            PipeAccessRights.FullControl,
+            AccessControlType.Deny));
         security.AddAccessRule(new PipeAccessRule(
             new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
             PipeAccessRights.ReadWrite,
