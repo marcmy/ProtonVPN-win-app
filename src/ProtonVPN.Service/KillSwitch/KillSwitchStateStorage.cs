@@ -55,23 +55,31 @@ public class KillSwitchStateStorage : IKillSwitchStateStorage
     {
         lock (_fileLock)
         {
-            if (string.IsNullOrWhiteSpace(_filePath) || !File.Exists(_filePath))
+            if (string.IsNullOrWhiteSpace(_filePath))
             {
-                return StandardKillSwitchState.Disarmed;
+                return StandardKillSwitchState.Armed;
             }
 
             try
             {
                 string json = File.ReadAllText(_filePath, Encoding.UTF8);
                 PersistedKillSwitchState? model = JsonSerializer.Deserialize<PersistedKillSwitchState>(json, _jsonOptions);
-                if (model is null || !Enum.IsDefined(model.State))
+                if (model?.State is not StandardKillSwitchState state || !Enum.IsDefined(state))
                 {
                     _logger.Error<FirewallLog>(
                         $"Kill switch state file '{_filePath}' contained invalid state data. Failing closed to Armed.");
                     return StandardKillSwitchState.Armed;
                 }
 
-                return model.State;
+                return state;
+            }
+            catch (FileNotFoundException)
+            {
+                return StandardKillSwitchState.Disarmed;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return StandardKillSwitchState.Disarmed;
             }
             catch (Exception ex)
             {
@@ -125,7 +133,7 @@ public class KillSwitchStateStorage : IKillSwitchStateStorage
 
     private sealed class PersistedKillSwitchState
     {
-        public StandardKillSwitchState State { get; set; }
+        public StandardKillSwitchState? State { get; set; }
         public DateTime UpdatedAtUtc { get; set; }
     }
 }

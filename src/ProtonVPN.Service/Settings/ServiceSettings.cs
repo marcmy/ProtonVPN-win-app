@@ -162,14 +162,22 @@ public class ServiceSettings : IServiceSettings
     {
         if (_settings == null)
         {
-            _settings = _storage.Get() ?? new MainSettingsIpcEntity();
-            if (_settings.KillSwitchMode == KillSwitchModeIpcEntity.Off &&
-                _ipFilter.PermanentSublayer.GetFilterCount() > 0)
+            MainSettingsIpcEntity? stored = _storage.Get();
+            _settings = stored ?? new MainSettingsIpcEntity();
+            if (_settings.KillSwitchMode == KillSwitchModeIpcEntity.Off)
             {
                 StandardKillSwitchState persistedStandardState = _killSwitchStateStorage?.Load() ?? StandardKillSwitchState.Disarmed;
-                _settings.KillSwitchMode = persistedStandardState is StandardKillSwitchState.Armed or StandardKillSwitchState.Disarming
-                    ? KillSwitchModeIpcEntity.Soft
-                    : KillSwitchModeIpcEntity.Hard;
+                if (stored is null && persistedStandardState == StandardKillSwitchState.Armed)
+                {
+                    // The independent armed marker survives loss of both settings and WFP filters.
+                    _settings.KillSwitchMode = KillSwitchModeIpcEntity.Soft;
+                }
+                else if (_ipFilter.PermanentSublayer.GetFilterCount() > 0)
+                {
+                    _settings.KillSwitchMode = persistedStandardState is StandardKillSwitchState.Armed or StandardKillSwitchState.Disarming
+                        ? KillSwitchModeIpcEntity.Soft
+                        : KillSwitchModeIpcEntity.Hard;
+                }
             }
         }
     }

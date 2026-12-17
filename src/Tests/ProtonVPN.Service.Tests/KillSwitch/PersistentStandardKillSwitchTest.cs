@@ -261,10 +261,42 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
-    public void CorruptKillSwitchStateFile_FailsClosedToArmed()
+    [DataRow("{corrupt json!!!")]
+    [DataRow("{}")]
+    [DataRow("{\"State\":null}")]
+    [DataRow("{\"State\":999}")]
+    [DataRow("{\"State\":\"Unknown\"}")]
+    public void CorruptKillSwitchStateFile_FailsClosedToArmed(string content)
     {
-        File.WriteAllText(_stateFilePath, "{corrupt json!!!");
+        File.WriteAllText(_stateFilePath, content);
         _stateStorage.Load().Should().Be(StandardKillSwitchState.Armed);
+    }
+
+    [TestMethod]
+    public void MissingStateFile_IsDisarmedButUnreadableStateFileFailsClosed()
+    {
+        _stateStorage.Load().Should().Be(StandardKillSwitchState.Disarmed);
+        File.WriteAllText(_stateFilePath, "{\"State\":\"Armed\"}");
+        using FileStream locked = File.Open(_stateFilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        _stateStorage.Load().Should().Be(StandardKillSwitchState.Armed);
+    }
+
+    [TestMethod]
+    public void AdvancedKillSwitch_StartupWithMissingFilters_RebuildsProtectionImmediately()
+    {
+        ApplyMode(KillSwitchModeIpcEntity.Hard);
+        CreateKillSwitch().Start();
+        _firewall.VerifyPersistentLeakProtectionActive().Should().BeTrue();
+    }
+
+    [TestMethod]
+    public void ArmedStandardState_StartupWithMissingSettingsAndFilters_RestoresProtection()
+    {
+        _settingsFileStorage.Get().Returns((MainSettingsIpcEntity?)null);
+        _stateStorage.Save(StandardKillSwitchState.Armed);
+        _serviceSettings.KillSwitchMode.Should().Be(KillSwitchMode.Soft);
+        CreateKillSwitch().Start();
+        _firewall.VerifyPersistentLeakProtectionActive().Should().BeTrue();
     }
 
     [TestMethod]

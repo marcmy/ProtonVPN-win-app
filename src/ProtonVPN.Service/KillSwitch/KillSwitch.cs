@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -97,10 +97,8 @@ public class KillSwitch : IKillSwitch, IServiceSettingsAware, IStartable
                     PersistStandardState(StandardKillSwitchState.Disarmed);
                 }
 
-                if (permanentFilterCount > 0)
-                {
-                    EnableLeakProtection(CreateDisconnectedState(), forceFullBlock: true);
-                }
+                // Advanced mode is always armed, including startup after WFP filters were lost.
+                EnableLeakProtection(CreateDisconnectedState(), forceFullBlock: true);
 
                 break;
             case KillSwitchMode.Off:
