@@ -167,10 +167,11 @@ internal static class NativeInstaller
                 if (!prior.Committed)
                 {
                     string[] recoveryRunning = recoveryServices.Running();
+                    var recoveryCoordinator = new MaintenanceCoordinator(new WindowsMaintenanceTransport(recoveryServices), new WfpVerifier());
+                    MaintenancePreparationResult? recoveryMaintenance = null;
                     if (recoveryRunning.Length > 0 || VpnProcesses.IsClientRunning(oldVersion))
                     {
-                        var recoveryMaintenance = new MaintenanceCoordinator(new WindowsMaintenanceTransport(recoveryServices), new WfpVerifier())
-                            .PrepareBeforeStop(oldVersion, recoveryRunning);
+                        recoveryMaintenance = recoveryCoordinator.PrepareBeforeStop(oldVersion, recoveryRunning);
                         Console.WriteLine(recoveryMaintenance.StatusSummary);
                         if (recoveryMaintenance.ShouldAbort)
                         {
@@ -187,6 +188,8 @@ internal static class NativeInstaller
                     _ = VpnProcesses.Stop(root, prior.Version, stopWatchdog: false, skipGracefulClientClose: true);
                     recoveryServices.Stop();
                     _ = VpnProcesses.Stop(root, prior.Version, stopWatchdog: true, skipGracefulClientClose: true);
+                    if (recoveryMaintenance is not null)
+                        recoveryCoordinator.VerifyAfterStop(recoveryMaintenance);
                     prior.Rollback();
                 }
                 recoveryServices.Restore(servicesToRestore);
@@ -239,6 +242,7 @@ internal static class NativeInstaller
             _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: false, skipGracefulClientClose: true);
             services.Stop();
             _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: true, skipGracefulClientClose: true);
+            maintenanceCoordinator.VerifyAfterStop(maintenance);
             var plan = PatchEngine.Plan(payload, root);
             Console.WriteLine($"Plan: {plan.Changed.Count} changed/new; {plan.Unchanged} byte-identical.");
             tx.Prepare(plan);

@@ -98,6 +98,28 @@ public class FirewallTransitionTests
     }
 
     [TestMethod]
+    public void PersistentVerification_FailsWhenAnyRequiredFullLayerBlockDisappears()
+    {
+        foreach (Layer layer in new[] { Layer.AppAuthConnectV4, Layer.AppAuthConnectV6, Layer.AppAuthRecvAcceptV6 })
+        {
+            _ipFilter = new InMemoryIpFilter();
+            Service.Firewall.Firewall firewall = CreateFirewall();
+            firewall.EnableLeakProtection(new FirewallParams
+            {
+                Persistent = true,
+                DnsBlockMode = DnsBlockMode.Nrpt,
+            });
+            firewall.VerifyPersistentLeakProtectionActive().Should().BeTrue();
+            Guid block = _ipFilter.Permanent.ActiveFilters.Single(f =>
+                f.Kind == "Layer" && f.Layer == layer && f.Action == Action.SoftBlock).Guid;
+            _ipFilter.Permanent.DestroyFilter(block);
+            _ipFilter.Permanent.GetFilterCount().Should().BeGreaterThan(0);
+            firewall.VerifyPersistentLeakProtectionActive().Should().BeFalse(
+                $"missing {layer} cannot be masked by unrelated persistent filters");
+        }
+    }
+
+    [TestMethod]
     public void SessionTypeTransition_DynamicToPermanentAndBack_HasZeroLeakWindowAtEveryIntermediateStep()
     {
         Service.Firewall.Firewall firewall = CreateFirewall();

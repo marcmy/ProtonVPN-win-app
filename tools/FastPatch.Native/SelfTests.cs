@@ -224,6 +224,13 @@ internal static class SelfTests
         Check(!verifiedPrep.ShouldAbort && verifiedPrep.IsPersistentProtectionVerified && verifiedPrep.TunnelWasTornDownForMaintenance,
             "Verified active Standard KS maintenance preparation failed.");
 
+        verifiedCoordinator.VerifyAfterStop(verifiedPrep);
+        var lostProtectionCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport([], new(false, false, false, false, "", false, null),
+                ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        Reject(() => lostProtectionCoordinator.VerifyAfterStop(verifiedPrep),
+            "Persistent protection lost after service shutdown");
+
         // Coordinator: service claims verified OR fails, while live WFP is NOT verified -> MUST ABORT (never claim unverified protection!)
         var unverifiedCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(

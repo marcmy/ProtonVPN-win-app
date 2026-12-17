@@ -335,6 +335,18 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
                 : "No persistent Kill Switch WFP block filters verified before patching.");
     }
 
+    // Verify again once the process and service have actually stopped: a shutdown path
+    // could remove a filter after an otherwise successful maintenance acknowledgement.
+    internal void VerifyAfterStop(MaintenancePreparationResult preparation)
+    {
+        if (!preparation.IsPersistentProtectionVerified)
+            return; // Explicitly disarmed/Off or legacy compatibility path, never claimed protected.
+        WfpVerificationResult result = wfpVerifier.VerifyProtonPersistentBlock();
+        if (!result.QuerySucceeded || !result.IsVerified)
+            throw new IOException("Persistent kill-switch protection was lost during service shutdown. Refusing to modify patch files. " +
+                (result.FailureReason ?? "WFP verification failed."));
+    }
+
     private static bool IsProtectionRequired(MaintenanceHandshakeResult handshake)
     {
         if (handshake.KillSwitchMode.Equals("Hard", StringComparison.OrdinalIgnoreCase))

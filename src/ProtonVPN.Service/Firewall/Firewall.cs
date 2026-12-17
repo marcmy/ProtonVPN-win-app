@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -85,9 +85,27 @@ internal class Firewall : IFirewall, IStartable
                 return false;
             }
 
-            return GetPermanentFilterCountUnsafe() > 0;
+            // A nonempty sublayer may contain only permits or DNS filters. Require every
+            // full-layer block installed by this service to still exist in the persistent sublayer.
+            // On restart, verification remains false until the old filter set is reconciled.
+            try
+            {
+                HashSet<Guid> live = _ipFilter.PermanentSublayer.GetFilters().ToHashSet();
+                return !_lastParams.PermanentStateAfterReboot &&
+                    HasLiveFullBlock(Layer.AppAuthConnectV4, live) &&
+                    HasLiveFullBlock(Layer.AppAuthConnectV6, live) &&
+                    HasLiveFullBlock(Layer.AppAuthRecvAcceptV6, live);
+            }
+            catch (NetworkFilterException ex)
+            {
+                _logger.Error<FirewallLog>("Failed to verify persistent full-layer block filters.", ex);
+                return false;
+            }
         }
     }
+
+    private bool HasLiveFullBlock(Layer layer, HashSet<Guid> live) =>
+        _firewallItems.Any(item => item.FullBlockLayer == layer && live.Contains(item.Guid));
 
     public uint GetPermanentFilterCount()
     {
@@ -914,7 +932,7 @@ internal class Firewall : IFirewall, IStartable
                 layer,
                 weight,
                 firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
+            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid, layer));
         });
     }
 
@@ -928,7 +946,7 @@ internal class Firewall : IFirewall, IStartable
                 layer,
                 weight,
                 firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
+            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid, layer));
         });
     }
 

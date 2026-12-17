@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2023 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -18,19 +18,22 @@
  */
 
 using System;
+using ProtonVPN.NetworkFilter;
 
 namespace ProtonVPN.Service.Firewall
 {
     internal class FirewallItem
     {
-        public FirewallItem(FirewallItemType itemType, Guid guid)
+        public FirewallItem(FirewallItemType itemType, Guid guid, Layer? fullBlockLayer = null)
         {
             ItemType = itemType;
             Guid = guid;
+            FullBlockLayer = fullBlockLayer;
         }
 
         public FirewallItemType ItemType { get; }
 
         public Guid Guid { get; }
+        public Layer? FullBlockLayer { get; }
     }
 }
