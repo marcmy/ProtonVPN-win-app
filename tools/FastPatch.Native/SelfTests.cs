@@ -55,6 +55,15 @@ internal static class SelfTests
         byte[] mergedEmpty = DependencyOverlay.Merge(baselineJson, emptyOverlay);
         Check(Encoding.UTF8.GetString(mergedEmpty) == baselineJson, "Empty dependency overlay unnecessarily mutated baseline deps.json.");
 
+        // Normal installation, legacy rollback and abandoned journals can all list
+        // the old WireGuard service. Never resurrect a tunnel without a connection.
+        Check(VpnServices.RestorableServiceNames([VpnServices.Main, VpnServices.WireGuard]).SetEquals([VpnServices.Main]),
+            "Service restoration must not restart a stale WireGuard tunnel.");
+        Check(VpnServices.RestorableServiceNames([VpnServices.WireGuard.ToLowerInvariant()]).Count == 0,
+            "WireGuard-only restoration must not restart a tunnel, regardless of casing.");
+        Check(VpnServices.RestorableServiceNames([VpnServices.Main]).SetEquals([VpnServices.Main]),
+            "Main service must still be restored.");
+
         // Service command parsing & older stopped WireGuard version compatibility
         string installRoot = @"C:\Program Files\Proton\VPN";
         Check(VpnServices.ParseServiceExecutable("wg", "\"C:\\Program Files\\Proton\\VPN\\v5.1.10\\ProtonVPN.WireGuardService.exe\" \"C:\\Program Files\\Proton\\VPN\\v5.1.10\\ServiceData\\WireGuard\\ProtonVPN.conf\" \"udp\"")

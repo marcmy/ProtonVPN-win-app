@@ -165,9 +165,17 @@ internal sealed class VpnServices : IDisposable
         }
     }
 
+    // WireGuard is a per-connection helper, not a standalone service to restore.
+    // Starting it from an old configuration creates an unmanaged tunnel even if
+    // the main service and client both report Disconnected. Only a new VPN
+    // connection may start it, including after rollback or journal recovery.
+    internal static HashSet<string> RestorableServiceNames(IEnumerable<string> names) =>
+        names.Where(name => !name.Equals(WireGuard, StringComparison.OrdinalIgnoreCase))
+            .ToHashSet(StringComparer.Ordinal);
+
     public void Restore(IEnumerable<string> names)
     {
-        var wanted = names.ToHashSet(StringComparer.Ordinal);
+        var wanted = RestorableServiceNames(names);
         foreach (var s in services)
         {
             if (!wanted.Contains(s.Name) || Stable(s) == 4) continue;
