@@ -11,6 +11,9 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AssemblyName>ProtonVPN.FastPatch.Native</AssemblyName>
   </PropertyGroup>
+  <ItemGroup>
+    <LinkerArg Include="/DEPENDENTLOADFLAG:0x800" />
+  </ItemGroup>
   <ItemGroup Condition="'$(FastPatchPayload)' != ''">
     <EmbeddedResource Include="$(FastPatchPayload)" LogicalName="FastPatch.payload.zip" />
   </ItemGroup>

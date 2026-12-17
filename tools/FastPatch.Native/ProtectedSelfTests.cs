@@ -9,6 +9,7 @@ internal static class ProtectedSelfTests
     public static void Run()
     {
         if (!ProtectedPaths.Elevated()) throw new UnauthorizedAccessException("Protected self-tests require elevation.");
+        SelfTests.RunCoreTests();
         ProtectedPaths.Check(ProtectedPaths.ProgramFiles);
         string fixture = Path.Combine(ProtectedPaths.ProgramFiles, ".FastPatchTest-" + Guid.NewGuid().ToString("N"));
         ProtectedPaths.CreatePrivateDirectory(fixture);
@@ -44,16 +45,77 @@ internal static class ProtectedSelfTests
                 new("v5.1.10/Changed.dll", existing, Hashing.Bytes(bytes), () => new MemoryStream(bytes), true),
                 new("v5.1.10/new/New.dll", newFile, Hashing.Bytes(added), () => new MemoryStream(added), false)
             ], 0);
+
+            // Handle-based Check succeeds on exclusively locked files while Prepare rejects with lock diagnostics.
+            using (File.Open(existing, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                ProtectedPaths.Check(existing);
+                var lockedTx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
+                Reject(() => lockedTx.Prepare(plan), "Locked destination during Prepare");
+                lockedTx.Rollback();
+                lockedTx.Finish();
+            }
+
+            // Private directory check must reject unprotected inheritance even when only Admins/SYSTEM are present.
+            string inheritedPrivate = Path.Combine(state, "inherited-child");
+            Directory.CreateDirectory(inheritedPrivate);
+            ProtectedPaths.CheckPrivate(inheritedPrivate);
+            Reject(() => ProtectedPaths.CheckPrivateDirectory(inheritedPrivate), "Unprotected private directory inheritance");
+            Directory.Delete(inheritedPrivate);
+
             var tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
             tx.Prepare(plan);
             Reject(() => tx.Apply(plan, n => { if (n == 2) throw new IOException("Injected interruption"); }), "Injected interruption");
             // Simulate a new process reading persisted state rather than in-memory state.
             var recovery = NativeTransaction.Open(root, state) ?? throw new IOException("Missing durable journal.");
             if (recovery.Committed) throw new IOException("Premature commit.");
+            // Rollback must refuse to delete a new file if unexpected content replaced it.
+            File.WriteAllText(newFile, "unexpected");
+            Reject(() => recovery.Rollback(), "Unexpected content on new file during rollback");
+            File.WriteAllBytes(newFile, added);
             recovery.Rollback();
             recovery.Finish();
             Check(File.ReadAllText(existing) == "old" && !Directory.Exists(Path.GetDirectoryName(newFile)), "Recovery did not restore original files.");
             Check(ReadAcl(existing) == initialAcl, "Rollback lost original file ACL.");
+
+            // Protected DACL (D:P) and explicit Deny-before-Allow ACE preservation across commit and rollback.
+            string protectedDeny = Path.Combine(version, "ProtectedDeny.dll");
+            File.WriteAllText(protectedDeny, "deny-old");
+            var pdInfo = new FileInfo(protectedDeny);
+            var pdAcl = new FileSecurity();
+            pdAcl.SetAccessRuleProtection(true, false);
+            pdAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinGuestsSid, null),
+                FileSystemRights.Write, AccessControlType.Deny));
+            pdAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            pdAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+                FileSystemRights.FullControl, AccessControlType.Allow));
+            pdAcl.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute, AccessControlType.Allow));
+            pdInfo.SetAccessControl(pdAcl);
+            string initialPdAcl = ReadAcl(protectedDeny);
+            ProtectedPaths.Check(protectedDeny);
+            byte[] pdNew = System.Text.Encoding.UTF8.GetBytes("deny-new");
+            var pdPlan = new CopyPlan([
+                new("v5.1.10/ProtectedDeny.dll", protectedDeny, Hashing.Bytes(pdNew), () => new MemoryStream(pdNew), true)
+            ], 0);
+            tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
+            tx.Prepare(pdPlan);
+            Reject(() => tx.Apply(pdPlan, _ => throw new IOException("Force rollback of protected deny file")), "Protected deny rollback");
+            recovery = NativeTransaction.Open(root, state) ?? throw new IOException("Missing journal for protected deny rollback.");
+            recovery.Rollback();
+            recovery.Finish();
+            Check(File.ReadAllText(protectedDeny) == "deny-old" && ReadAcl(protectedDeny) == initialPdAcl &&
+                new FileInfo(protectedDeny).GetAccessControl(AccessControlSections.Access).AreAccessRulesProtected,
+                "Rollback lost protected DACL or Deny ACE ordering.");
+            tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
+            tx.Prepare(pdPlan);
+            tx.Apply(pdPlan);
+            tx.Finish();
+            Check(File.ReadAllText(protectedDeny) == "deny-new" && ReadAcl(protectedDeny) == initialPdAcl &&
+                new FileInfo(protectedDeny).GetAccessControl(AccessControlSections.Access).AreAccessRulesProtected,
+                "Commit lost protected DACL or Deny ACE ordering.");
+            File.Delete(protectedDeny);
+
             tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
             tx.Prepare(plan);
             string id = Path.GetFileName(fixture)[".FastPatchTest-".Length..];
@@ -96,10 +158,41 @@ internal static class ProtectedSelfTests
                 "Stale inherited TrustedInstaller grant was lost.");
             ProtectedPaths.Check(stale);
 
+            // Hard links must be rejected.
             string hardLink = Path.Combine(version, "link.dll");
             if (!CreateHardLinkW(hardLink, existing, IntPtr.Zero)) throw new IOException("Unable to create hardlink test fixture.");
             Reject(() => ProtectedPaths.Check(existing), "Hard link");
             File.Delete(hardLink);
+
+            // Reparse points (file symlink, dangling symlink, directory symlink) must be rejected without following.
+            string fileSymLink = Path.Combine(version, "symlink.dll");
+            if (!CreateSymbolicLinkW(fileSymLink, existing, 0)) throw new IOException("Unable to create file symlink fixture.");
+            try
+            {
+                Reject(() => ProtectedPaths.Check(fileSymLink), "File symlink");
+                Reject(() => ProtectedPaths.CheckTree(version), "Tree containing file symlink");
+            }
+            finally { File.Delete(fileSymLink); }
+
+            string danglingLink = Path.Combine(version, "dangling.dll");
+            if (!CreateSymbolicLinkW(danglingLink, Path.Combine(version, "does-not-exist.dll"), 0))
+                throw new IOException("Unable to create dangling symlink fixture.");
+            try
+            {
+                Check(ProtectedPaths.ExistsRaw(danglingLink), "ExistsRaw failed to detect dangling symlink.");
+                Reject(() => ProtectedPaths.Check(danglingLink), "Dangling file symlink");
+            }
+            finally { File.Delete(danglingLink); }
+
+            string dirSymLink = Path.Combine(version, "dirlink");
+            if (!CreateSymbolicLinkW(dirSymLink, version, 1)) throw new IOException("Unable to create directory symlink fixture.");
+            try
+            {
+                Reject(() => ProtectedPaths.Check(dirSymLink), "Directory symlink");
+                Reject(() => ProtectedPaths.CheckTree(version), "Tree containing directory symlink");
+            }
+            finally { Directory.Delete(dirSymLink); }
+
             string untrusted = Path.Combine(version, "untrusted");
             Directory.CreateDirectory(untrusted);
             var info = new DirectoryInfo(untrusted);
@@ -119,19 +212,20 @@ internal static class ProtectedSelfTests
         finally
         {
             // Only this privately owned fixture is removed.
-            ProtectedPaths.Check(fixture);
+            ProtectedPaths.CheckPrivateDirectory(fixture);
             Directory.Delete(fixture, recursive: true);
         }
     }
+
     public static void CrashWorker(string id)
     {
         if (!ProtectedPaths.Elevated() || !Guid.TryParseExact(id, "N", out _))
             throw new UnauthorizedAccessException("Invalid protected crash-test fixture.");
         string fixture = Path.Combine(ProtectedPaths.ProgramFiles, ".FastPatchTest-" + id);
-        ProtectedPaths.CheckPrivate(fixture);
+        ProtectedPaths.CheckPrivateDirectory(fixture);
         string root = Path.Combine(fixture, "install"), state = Path.Combine(fixture, "state");
-        ProtectedPaths.CheckPrivate(root);
-        ProtectedPaths.CheckPrivate(state);
+        ProtectedPaths.CheckPrivateDirectory(root);
+        ProtectedPaths.CheckPrivateDirectory(state);
         string version = Path.Combine(root, "v5.1.10");
         byte[] bytes = System.Text.Encoding.UTF8.GetBytes("new"), added = System.Text.Encoding.UTF8.GetBytes("added");
         var plan = new CopyPlan([
@@ -161,4 +255,7 @@ internal static class ProtectedSelfTests
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateHardLinkW(string file, string existing, IntPtr security);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateSymbolicLinkW(string symlinkFileName, string targetFileName, uint flags);
 }

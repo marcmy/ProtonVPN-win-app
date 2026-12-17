@@ -28,7 +28,32 @@ internal static class FixtureGuard
 
 internal static class PatchEngine
 {
-    public static CopyPlan Plan(Payload payload, string root)
+    public static CopyPlan Plan(Payload payload, string root) => PlanCore(payload, root, allowSharedRead: false);
+
+    public static bool TryPlanPreflight(Payload payload, string root, out CopyPlan? plan)
+    {
+        try
+        {
+            plan = PlanCore(payload, root, allowSharedRead: true);
+            return true;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw;
+        }
+        catch (IOException)
+        {
+            plan = null;
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            plan = null;
+            return false;
+        }
+    }
+
+    private static CopyPlan PlanCore(Payload payload, string root, bool allowSharedRead)
     {
         Paths.CheckAncestors(root);
         string version = Paths.Under(root, "v" + payload.Version);
@@ -46,7 +71,7 @@ internal static class PatchEngine
             bool identical = false;
             if (existed)
             {
-                try { identical = Hashing.Equal(Hashing.File(destination), hash); }
+                try { identical = Hashing.Equal(allowSharedRead ? Hashing.FileShared(destination) : Hashing.File(destination), hash); }
                 catch (IOException ex) { throw new IOException($"Cannot read {relative}. {RestartManager.Describe(destination)}", ex); }
             }
             if (identical) unchanged++;
@@ -62,7 +87,8 @@ internal static class PatchEngine
         foreach (var overlay in DependencyOverlay.Overlays(payload))
         {
             string name = DependencyOverlay.FileName(overlay);
-            byte[] bytes = DependencyOverlay.Merge(File.ReadAllText(Paths.Under(version, name)), overlay);
+            string baseline = allowSharedRead ? ReadAllTextShared(Paths.Under(version, name)) : File.ReadAllText(Paths.Under(version, name));
+            byte[] bytes = DependencyOverlay.Merge(baseline, overlay);
             Add($"v{payload.Version}/{name}", Hashing.Bytes(bytes), bytes.Length, () => new MemoryStream(bytes, writable: false), true);
         }
         var manifest = new JsonObject
@@ -78,6 +104,13 @@ internal static class PatchEngine
         Add($"v{payload.Version}/patch-manifest.json", Hashing.Bytes(manifestBytes), manifestBytes.Length,
             () => new MemoryStream(manifestBytes, writable: false), false);
         return new(changed, unchanged);
+    }
+
+    private static string ReadAllTextShared(string path)
+    {
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        using var reader = new StreamReader(stream);
+        return reader.ReadToEnd();
     }
 
     public static void Apply(CopyPlan plan, string root, Action<int>? afterCopy = null)

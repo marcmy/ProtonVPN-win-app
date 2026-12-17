@@ -26,15 +26,18 @@ internal static class DependencyOverlay
             _ = Payload.Required(overlay, "runtimeTarget");
             var assets = overlay["assets"]!.AsObject();
             foreach (var kind in Kinds)
-            foreach (var asset in assets[kind]!.AsObject())
             {
-                string path = Paths.Relative(asset.Key);
-                if (!paths.Contains(path) || (kind != "resources" && path.Contains('/')) ||
-                    (kind == "resources" && path.Split('/').Length != 2) ||
-                    Paths.IsReserved(path) || (Path.GetFileName(path).StartsWith("ProtonVPN", StringComparison.OrdinalIgnoreCase)) ||
-                    new[] { "hostfxr.dll", "hostpolicy.dll", "coreclr.dll" }.Contains(path, StringComparer.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"Unsafe or undeclared dependency asset: {path}");
-                _ = asset.Value!.AsObject();
+                if (assets[kind] is not JsonObject group) continue;
+                foreach (var asset in group)
+                {
+                    string path = Paths.Relative(asset.Key);
+                    if (!paths.Contains(path) || (kind != "resources" && path.Contains('/')) ||
+                        (kind == "resources" && path.Split('/').Length != 2) ||
+                        Paths.IsReserved(path) || (Path.GetFileName(path).StartsWith("ProtonVPN", StringComparison.OrdinalIgnoreCase)) ||
+                        new[] { "hostfxr.dll", "hostpolicy.dll", "coreclr.dll" }.Contains(path, StringComparer.OrdinalIgnoreCase))
+                        throw new InvalidDataException($"Unsafe or undeclared dependency asset: {path}");
+                    _ = asset.Value!.AsObject();
+                }
             }
         }
     }
@@ -48,10 +51,12 @@ internal static class DependencyOverlay
         var target = document["targets"]![targetName]!.AsObject();
         var replacements = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var entry = new JsonObject();
+        var overlayAssets = overlay["assets"] as JsonObject;
         foreach (string kind in Kinds)
         {
+            if (overlayAssets?[kind] is not JsonObject sourceGroup) continue;
             var group = new JsonObject();
-            foreach (var asset in overlay["assets"]![kind]!.AsObject())
+            foreach (var asset in sourceGroup)
             {
                 string path = Paths.Relative(asset.Key);
                 replacements.Add(kind + "/" + path);
@@ -59,6 +64,8 @@ internal static class DependencyOverlay
             }
             if (group.Count > 0) entry[kind] = group;
         }
+        if (entry.Count == 0 && target[Key] is null)
+            return System.Text.Encoding.UTF8.GetBytes(baseline);
         foreach (var library in target.ToArray())
         foreach (string kind in Kinds.Append("runtimeTargets"))
         {

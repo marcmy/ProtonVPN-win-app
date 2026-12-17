@@ -106,7 +106,9 @@ jobs:
             @{ Source = '.github/scripts/test-fork-regressions.ps1'; Name = 'test-fork-regressions.ps1' },
             @{ Source = 'scripts/New-ProtonVPNPatchSfx.ps1'; Name = 'New-ProtonVPNPatchSfx.ps1' },
             @{ Source = 'scripts/Install-ProtonVPNPatch.ps1'; Name = 'Install-ProtonVPNPatch.ps1' },
-            @{ Source = 'scripts/Install-ProtonVPNPatch.cmd'; Name = 'Install-ProtonVPNPatch.cmd' }
+            @{ Source = 'scripts/Install-ProtonVPNCompletePatch.ps1'; Name = 'Install-ProtonVPNCompletePatch.ps1' },
+            @{ Source = 'scripts/Install-ProtonVPNPatch.cmd'; Name = 'Install-ProtonVPNPatch.cmd' },
+            @{ Source = 'scripts/Build-NativeFastPatch.ps1'; Name = 'Build-NativeFastPatch.ps1' }
           )
 
           foreach ($tool in $tools) {
@@ -115,6 +117,16 @@ jobs:
             }
 
             Copy-Item -LiteralPath $tool.Source -Destination (Join-Path $env:RUNNER_TEMP $tool.Name) -Force
+          }
+
+          $nativeStage = Join-Path $env:RUNNER_TEMP 'FastPatch.Native'
+          Remove-Item -LiteralPath $nativeStage -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $nativeStage | Out-Null
+          foreach ($file in @(Get-ChildItem -LiteralPath 'tools/FastPatch.Native' -File | Where-Object { $_.Extension -in @('.cs', '.csproj') })) {
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $nativeStage $file.Name) -Force
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $nativeStage 'FastPatch.Native.csproj') -PathType Leaf)) {
+            throw 'Required Native FastPatch project was not preserved.'
           }
 
       - name: Port complete maintained fork
@@ -204,6 +216,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts/logs | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/ProtonVPN.Client.Patch | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/Installer | Out-Null
+          New-Item -ItemType Directory -Force -Path artifacts/LegacyInstaller | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/launcher-build-output | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/runtime-dependency-output | Out-Null
 
@@ -324,7 +337,7 @@ jobs:
             -LogsDirectory artifacts/logs `
             -RepeatServerHealth
 
-      - name: Package versioned patch artifacts
+      - name: Package versioned patch payload and legacy fallback installer
         id: package
         env:
           TARGET_VERSION: ${{ steps.target-version.outputs.target_version }}
@@ -340,9 +353,23 @@ jobs:
             -SourceCommit $sourceCommit `
             -SourceRef $env:TARGET_BRANCH `
             -WorkflowRunId $env:WORKFLOW_RUN_ID `
+            -InstallerDirectory artifacts/LegacyInstaller `
+            -InstallerFileName "ProtonVPN-Custom-Patch-$env:TARGET_VERSION-Legacy.exe" `
             -BuilderPath (Join-Path $env:RUNNER_TEMP 'New-ProtonVPNPatchSfx.ps1') `
             -InstallerScriptPath (Join-Path $env:RUNNER_TEMP 'Install-ProtonVPNPatch.ps1') `
+            -CompleteInstallerScriptPath (Join-Path $env:RUNNER_TEMP 'Install-ProtonVPNCompletePatch.ps1') `
             -InstallerLauncherPath (Join-Path $env:RUNNER_TEMP 'Install-ProtonVPNPatch.cmd')
+
+      - name: Build default Native AOT FastPatch installer
+        env:
+          TARGET_VERSION: ${{ steps.target-version.outputs.target_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:RUNNER_TEMP 'Build-NativeFastPatch.ps1') `
+            -PatchPath artifacts/ProtonVPN.Client.Patch `
+            -OutputDirectory artifacts/Installer `
+            -OutputFileName "ProtonVPN-Custom-Patch-$env:TARGET_VERSION.exe" `
+            -ProjectPath (Join-Path $env:RUNNER_TEMP 'FastPatch.Native/FastPatch.Native.csproj')
 
       - name: Create verified patched-branch bundle
         env:
@@ -378,11 +405,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload installer artifact
+      - name: Upload default Native installer artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: protonvpn-custom-patch-installer-${{ steps.target-version.outputs.target_version }}-both
           path: artifacts/Installer/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload legacy fallback installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: protonvpn-custom-patch-installer-legacy-${{ steps.target-version.outputs.target_version }}-both
+          path: artifacts/LegacyInstaller/*.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -488,11 +523,25 @@ jobs:
           name: protonvpn-client-patch-${{ needs.patch_build.outputs.target_version }}-both
           path: artifacts-to-attest/raw-patch
 
-      - name: Download installer artifact
+      - name: Download default Native installer artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: protonvpn-custom-patch-installer-${{ needs.patch_build.outputs.target_version }}-both
           path: artifacts-to-attest/installer
+
+      - name: Download legacy fallback installer artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: protonvpn-custom-patch-installer-legacy-${{ needs.patch_build.outputs.target_version }}-both
+          path: artifacts-to-attest/legacy-installer
+
+      - name: Verify attestation subjects are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s artifacts-to-attest/raw-patch/patch-manifest.json
+          test "$(find artifacts-to-attest/installer -maxdepth 1 -type f -name '*.exe' | wc -l)" -eq 1
+          test "$(find artifacts-to-attest/legacy-installer -maxdepth 1 -type f -name '*.exe' | wc -l)" -eq 1
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -500,3 +549,4 @@ jobs:
           subject-path: |
             artifacts-to-attest/raw-patch/patch-manifest.json
             artifacts-to-attest/installer/*.exe
+            artifacts-to-attest/legacy-installer/*.exe

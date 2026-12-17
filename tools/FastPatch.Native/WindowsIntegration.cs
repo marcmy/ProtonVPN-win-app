@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.Win32.SafeHandles;
 
 namespace ProtonVPN.FastPatch.Native;
@@ -53,26 +54,59 @@ internal sealed class VpnServices : IDisposable
                 if (!QueryServiceConfigW(handle, buffer, size, out _)) throw Error($"Query {name} configuration");
                 var config = Marshal.PtrToStructure<ServiceConfig>(buffer);
                 string command = Marshal.PtrToStringUni(config.BinaryPath) ?? "";
-                string executable;
-                if (command.StartsWith('"'))
-                {
-                    int end = command.IndexOf('"', 1);
-                    if (end < 0) throw new IOException($"Invalid service command for {name}.");
-                    executable = command[1..end];
-                }
-                else
-                {
-                    // Only an exact unquoted executable with no arguments is unambiguous.
-                    executable = command;
-                }
+                string executable = ParseServiceExecutable(name, command);
                 if (!executable.Equals(expected, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (optional && name.Equals(WireGuard, StringComparison.OrdinalIgnoreCase) &&
+                        IsStoppedSiblingWireGuardService(ProtectedPaths.InstallRoot, executable, State(new Service(name, handle))))
+                    {
+                        Console.WriteLine($"Skipping stopped {name} service pointing to another version: {executable}");
+                        handle.Dispose();
+                        return;
+                    }
                     throw new IOException($"Service {name} points to another installation: {executable}");
+                }
                 ProtectedPaths.Check(expected);
                 services.Add(new(name, handle));
             }
             finally { Marshal.FreeHGlobal(buffer); }
         }
         catch { handle.Dispose(); throw; }
+    }
+
+    internal static string ParseServiceExecutable(string name, string command)
+    {
+        if (command.StartsWith('"'))
+        {
+            int end = command.IndexOf('"', 1);
+            if (end < 0) throw new IOException($"Invalid service command for {name}.");
+            return command[1..end];
+        }
+        // Only an exact unquoted executable with no arguments is unambiguous.
+        return command;
+    }
+
+    internal static bool IsStoppedSiblingWireGuardService(string installRoot, string executable, uint currentState)
+    {
+        if (currentState != 1 || string.IsNullOrWhiteSpace(executable))
+            return false;
+        try
+        {
+            string rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
+            string exeFull = Path.GetFullPath(executable);
+            string prefix = rootFull + Path.DirectorySeparatorChar;
+            if (!exeFull.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return false;
+            string relative = exeFull[prefix.Length..].Replace('\\', '/');
+            string[] parts = relative.Split('/');
+            return parts.Length == 2 &&
+                Regex.IsMatch(parts[0], @"^v\d+\.\d+\.\d+(\.\d+)?$", RegexOptions.IgnoreCase) &&
+                parts[1].Equals("ProtonVPN.WireGuardService.exe", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     public string[] Running() => services.Where(s => Stable(s) == 4).Select(s => s.Name).ToArray();
@@ -206,24 +240,35 @@ internal sealed class VpnServices : IDisposable
 
 internal static class VpnProcesses
 {
-    public static bool IsClientRunning(string versionRoot)
+    public static bool IsClientRunning(string versionRoot, int? filterSessionId = null)
     {
-        return GetRunningClientSessionIds(versionRoot).Length > 0;
+        return GetRunningClientSessionIds(versionRoot, filterSessionId).Length > 0;
     }
 
-    public static int[] GetRunningClientSessionIds(string versionRoot)
+    public static int[] GetRunningClientSessionIds(string versionRoot, int? filterSessionId = null)
     {
-        string expected = Path.Combine(versionRoot, "ProtonVPN.Client.exe");
+        string expected = Path.GetFullPath(Path.Combine(versionRoot, "ProtonVPN.Client.exe"));
         var sessions = new HashSet<int>();
         foreach (var process in Process.GetProcessesByName("ProtonVPN.Client"))
         using (process)
         {
-            if (process.HasExited) continue;
+            int sessionId;
+            try
+            {
+                sessionId = process.SessionId;
+                if (filterSessionId.HasValue && sessionId != filterSessionId.Value) continue;
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or Win32Exception)
+            {
+                continue;
+            }
             using var handle = OpenProcess(0x1000 | 0x00100000, false, process.Id);
             if (handle.IsInvalid)
             {
-                if (process.HasExited) continue;
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "Identify existing client");
+                int err = Marshal.GetLastWin32Error();
+                if (err == 87 || SafeHasExited(process)) continue;
+                if (filterSessionId.HasValue && err == 5) continue;
+                throw new Win32Exception(err, "Identify existing client");
             }
             var path = new StringBuilder(32768);
             int length = path.Capacity;
@@ -234,10 +279,23 @@ internal static class VpnProcesses
             }
             if (path.ToString().Equals(expected, StringComparison.OrdinalIgnoreCase))
             {
-                sessions.Add(process.SessionId);
+                sessions.Add(sessionId);
             }
         }
         return sessions.OrderBy(id => id).ToArray();
+    }
+
+    public static bool TryVerifyProcessIdentity(uint pid, string expectedImagePath, int expectedSessionId)
+    {
+        if (pid == 0 || pid > int.MaxValue) return false;
+        if (!ProcessIdToSessionId(pid, out uint actualSessionId) || actualSessionId != (uint)expectedSessionId)
+            return false;
+        using var handle = OpenProcess(0x1000 | 0x00100000, false, checked((int)pid));
+        if (handle.IsInvalid) return false;
+        var path = new StringBuilder(32768);
+        int length = path.Capacity;
+        if (!QueryFullProcessImageNameW(handle, 0, path, ref length)) return false;
+        return path.ToString().Equals(Path.GetFullPath(expectedImagePath), StringComparison.OrdinalIgnoreCase);
     }
 
     public static bool WaitForClientExit(string versionRoot, TimeSpan timeout)
@@ -254,13 +312,14 @@ internal static class VpnProcesses
         return !IsClientRunning(versionRoot);
     }
 
-    public static bool Stop(string root, string version, bool stopWatchdog)
+    public static bool Stop(string root, string version, bool stopWatchdog, bool skipGracefulClientClose = false)
     {
-        string versionRoot = Path.Combine(root, "v" + version);
+        string versionRoot = Path.GetFullPath(Path.Combine(root, "v" + version));
+        string versionPrefix = Path.TrimEndingDirectorySeparator(versionRoot) + Path.DirectorySeparatorChar;
         var expected = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
             ["ProtonVPN.Client"] = Path.Combine(versionRoot, "ProtonVPN.Client.exe"),
-            ["ProtonVPN.Launcher"] = Path.Combine(root, "ProtonVPN.Launcher.exe")
+            ["ProtonVPN.Launcher"] = Path.GetFullPath(Path.Combine(root, "ProtonVPN.Launcher.exe"))
         };
         if (stopWatchdog) expected["ProtonVPN.NrptWatchdog"] = Path.Combine(versionRoot, "ProtonVPN.NrptWatchdog.exe");
         bool client = false;
@@ -268,35 +327,73 @@ internal static class VpnProcesses
         foreach (var process in Process.GetProcessesByName(pair.Key))
         using (process)
         {
-            if (process.HasExited) continue;
-            // Same process handle is used to validate the image and terminate; no PID reuse window.
-            using var handle = OpenProcess(0x1000 | 0x0001 | 0x00100000, false, process.Id);
-            if (handle.IsInvalid)
+            bool graceful = !(skipGracefulClientClose && pair.Key.Equals("ProtonVPN.Client", StringComparison.OrdinalIgnoreCase));
+            if (StopMatchingProcess(process, pair.Key, imagePath => imagePath.Equals(pair.Value, StringComparison.OrdinalIgnoreCase), graceful))
+                client |= pair.Key.Equals("ProtonVPN.Client", StringComparison.OrdinalIgnoreCase);
+        }
+
+        if (stopWatchdog)
+        {
+            // After SCM services stop, also terminate any remaining ProtonVPN.* helper processes
+            // executing out of the target version directory (e.g., RestoreInternet, TlsVerify, or future helpers).
+            string mainServiceExe = Path.Combine(versionRoot, "ProtonVPNService.exe");
+            string wgServiceExe = Path.Combine(versionRoot, "ProtonVPN.WireGuardService.exe");
+            foreach (var process in Process.GetProcesses())
+            using (process)
             {
-                if (process.HasExited) continue;
-                throw new Win32Exception(Marshal.GetLastWin32Error(), $"Open {pair.Key}");
+                string procName;
+                try { procName = process.ProcessName; }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { continue; }
+                if (!procName.StartsWith("ProtonVPN", StringComparison.OrdinalIgnoreCase)) continue;
+                _ = StopMatchingProcess(process, procName, imagePath =>
+                    imagePath.StartsWith(versionPrefix, StringComparison.OrdinalIgnoreCase) &&
+                    !imagePath.Equals(mainServiceExe, StringComparison.OrdinalIgnoreCase) &&
+                    !imagePath.Equals(wgServiceExe, StringComparison.OrdinalIgnoreCase),
+                    allowGracefulClose: false);
             }
-            var path = new StringBuilder(32768);
-            int length = path.Capacity;
-            if (!QueryFullProcessImageNameW(handle, 0, path, ref length))
-            {
-                if (WaitForSingleObject(handle, 0) == 0) continue;
-                throw new Win32Exception(Marshal.GetLastWin32Error(), $"Identify {pair.Key}");
-            }
-            if (!path.ToString().Equals(pair.Value, StringComparison.OrdinalIgnoreCase)) continue;
-            client |= pair.Key == "ProtonVPN.Client";
-            Console.WriteLine($"Closing {pair.Key} (PID {process.Id})...");
-            try
-            {
-                if (process.CloseMainWindow() && WaitForSingleObject(handle, 3000) == 0) continue;
-            }
-            catch (InvalidOperationException) { }
-            if (WaitForSingleObject(handle, 0) == 0) continue;
-            if (!TerminateProcess(handle, 0) && WaitForSingleObject(handle, 0) != 0)
-                throw new Win32Exception(Marshal.GetLastWin32Error(), $"Terminate {pair.Key}");
-            if (WaitForSingleObject(handle, 10000) != 0) throw new IOException($"{pair.Key} did not exit.");
         }
         return client;
+    }
+
+    private static bool StopMatchingProcess(Process process, string label, Func<string, bool> imageMatches, bool allowGracefulClose)
+    {
+        if (SafeHasExited(process)) return false;
+        // Same process handle is used to validate the image and terminate; no PID reuse window.
+        using var handle = OpenProcess(0x1000 | 0x0001 | 0x00100000, false, process.Id);
+        if (handle.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err == 87 || SafeHasExited(process)) return false;
+            throw new Win32Exception(err, $"Open {label}");
+        }
+        var path = new StringBuilder(32768);
+        int length = path.Capacity;
+        if (!QueryFullProcessImageNameW(handle, 0, path, ref length))
+        {
+            if (WaitForSingleObject(handle, 0) == 0) return false;
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Identify {label}");
+        }
+        if (!imageMatches(path.ToString())) return false;
+        Console.WriteLine($"Closing {label} (PID {process.Id})...");
+        if (allowGracefulClose)
+        {
+            try
+            {
+                if (process.CloseMainWindow() && WaitForSingleObject(handle, 3000) == 0) return true;
+            }
+            catch (InvalidOperationException) { }
+        }
+        if (WaitForSingleObject(handle, 0) == 0) return true;
+        if (!TerminateProcess(handle, 0) && WaitForSingleObject(handle, 0) != 0)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), $"Terminate {label}");
+        if (WaitForSingleObject(handle, 10000) != 0) throw new IOException($"{label} did not exit.");
+        return true;
+    }
+
+    private static bool SafeHasExited(Process process)
+    {
+        try { return process.HasExited; }
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception) { return false; }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -304,6 +401,9 @@ internal static class VpnProcesses
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder path, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool TerminateProcess(SafeProcessHandle process, uint exitCode);

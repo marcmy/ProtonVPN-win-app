@@ -1,50 +1,53 @@
 # Native FastPatch
 
-Experimental .NET 10 Native AOT implementation of the complete Proton VPN FastPatch. The existing PowerShell/C# production artifact remains available and unchanged while native installation is validated.
+Default .NET 10 Native AOT implementation of the complete Proton VPN FastPatch installer. Both the default Native AOT installer (`ProtonVPN-Custom-Patch-<Version>.exe`) and the retained legacy PowerShell/SFX fallback installer (`ProtonVPN-Custom-Patch-<Version>-Legacy.exe`) are built and build-provenance attested in CI and manual/future-version production workflows.
 
 ## Build
 
 On Windows x64 with .NET 10 and the Native AOT C++/Windows SDK build tools:
 
-    pwsh -File scripts/Build-NativeFastPatch.ps1 -PatchPath artifacts/ProtonVPN.Client.Patch -OutputDirectory artifacts/NativeFastPatch
+    pwsh -File scripts/Build-NativeFastPatch.ps1 -PatchPath artifacts/ProtonVPN.Client.Patch -OutputDirectory artifacts/Installer
 
-The builder embeds the existing complete schema-v2 ZIP into a standalone native EXE. No installed .NET runtime, PowerShell or Robocopy is needed to run the executable. CI publishes it as a separate PR artifact.
+The builder validates that the payload contains no reparse points, embeds the complete schema-v2 ZIP into a standalone native EXE, verifies PE `DependentLoadFlags = 0x0800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`), validates the embedded payload, and runs self-tests (`--self-test` unelevated or `--self-test-protected` elevated, both running the full core unit suite). No installed .NET runtime, PowerShell, or Robocopy is needed to run the executable.
 
 ## Commands
 
-    ProtonVPN-FastPatch-Native-Preview.exe --validate
-    ProtonVPN-FastPatch-Native-Preview.exe --plan "C:\Program Files\Proton\VPN"
-    ProtonVPN-FastPatch-Native-Preview.exe --check-install
-    ProtonVPN-FastPatch-Native-Preview.exe --install
-    ProtonVPN-FastPatch-Native-Preview.exe --self-test
-    ProtonVPN-FastPatch-Native-Preview.exe --self-test-protected
+    ProtonVPN-Custom-Patch-5.1.10.exe --validate
+    ProtonVPN-Custom-Patch-5.1.10.exe --plan "C:\Program Files\Proton\VPN"
+    ProtonVPN-Custom-Patch-5.1.10.exe --check-install
+    ProtonVPN-Custom-Patch-5.1.10.exe --install
+    ProtonVPN-Custom-Patch-5.1.10.exe --self-test
+    ProtonVPN-Custom-Patch-5.1.10.exe --self-test-protected
 
-Double-clicking the embedded installer asks for confirmation. Live installation uses only the embedded payload, the default Program Files installation, and administrator elevation. External archives are supported only for validation, planning and non-elevated fixture testing. SHA-256 checks consistency with the manifest; they do not independently authenticate an untrusted executable or archive.
+Double-clicking the embedded installer displays the target version, build mode, and file count, then asks for confirmation. Live installation uses only the embedded payload, the default Program Files installation, and administrator elevation. External archives are supported only for validation, planning, and non-elevated fixture testing. SHA-256 checks verify consistency with the manifest; verify GitHub build-provenance attestations (`gh attestation verify`) to authenticate downloaded release binaries.
 
-### Installation and recovery
+### Elevation security, path checks, and ACL preservation
 
-The native worker checks that the installation root, version files and service executables are protected from non-administrative writes, rejects reparse points and hard links, and uses the same global installer mutex as the legacy implementation. It validates the service binary paths, closes the matching UI/launcher processes, stops the registered Proton services and checks remaining target processes. It does not terminate arbitrary lock owners; Restart Manager reports them for troubleshooting.
+- **DLL search-order hardening:** Linked with `/DEPENDENTLOADFLAG:0x800` (`LOAD_LIBRARY_SEARCH_SYSTEM32`) and calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` on startup alongside `[DefaultDllImportSearchPaths(DllImportSearchPath.System32)]`, preventing DLL planting from user-writable folders such as `Downloads` across UAC.
+- **Canonical pinned elevation:** Before requesting elevation, the unelevated parent pins the executable handle without write/delete sharing, checks single hard-link count, resolves its canonical local volume path via `GetFinalPathNameByHandleW` (rejecting UNC/network paths and preventing junction-swap TOCTOU), and launches the elevated worker from that canonical path.
+- **Atomic handle-based protection checks:** `ProtectedPaths` opens targets with `CreateFileW(..., READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_ALL, ..., OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)` and verifies attributes (rejecting reparse points and dangling symlinks), single hard-link count, trusted owner (`Administrators`/`SYSTEM`/`TrustedInstaller`), and DACL on the same kernel handle — avoiding TOCTOU and working even on exclusively locked files. Private state/snapshot roots additionally require `SE_DACL_PROTECTED`.
+- **Single-handle snapshotting and ACL preservation:** During `Prepare`, each changed existing file is opened once with exclusive `CreateFileW(..., FILE_FLAG_OPEN_REPARSE_POINT)`, validated, ACL-captured, snapshotted, and hash-verified on that handle. Changed files are staged alongside the destination with preserved original ACLs (including protected `D:P` DACLs and explicit Deny-before-Allow ACE ordering) and published atomically via `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)`. New files inherit the destination directory's permissions. `ServiceData` is excluded from changes.
 
-The worker checks changed destinations, creates verified administrator-only rollback copies and flushes a recovery journal before changing any file. Identical files are skipped. Dependency overlays preserve unrelated assets. Changed files are published atomically with verified hashes and preserved original access-control lists; new files inherit the destination directory's permissions. Rollback restores original access permissions as well as file contents. ServiceData is excluded from changes. A process interruption leaves a durable pending journal. The next native installation attempts recovery before any new transaction; if recovery is unsuccessful, it leaves the journal and snapshots intact. The installer restores previously running services and the unelevated parent restarts a previously running client when appropriate. A directly elevated launch does not restart the client elevated. Exit code 2 indicates that patching succeeded but the unelevated client failed its restart check.
+The native installer intentionally refuses installations with non-administrative write permissions (including on service executables). Restore the vendor installation's standard ACLs before live installation. Use `--check-install` to inspect both the install root and the target version tree before installing.
 
-Logs, pending recovery state and the three most recent rollback snapshots/receipts are retained under:
+### Transaction integrity, compatibility, and recovery
+
+- Uses the same `Global\ProtonVPNCustomPatchInstaller` mutex as the legacy installer to prevent concurrent runs.
+- Runs a read-only preflight check before stopping processes or disconnecting an active VPN so incompatible dependency manifests fail early and already up-to-date installations exit cleanly as a no-op.
+- Handles stopped `ProtonVPN WireGuard` services still pointing to a previous `vX.Y.Z` sibling folder after official upgrades, skips requiring `ProtonVPN.Launcher.exe` on `service`-only patches, leaves `.deps.json` byte-identical on empty overlays, and cleans up lingering `ProtonVPN.*` helper executables inside the target version directory after SCM services stop.
+- Logs, pending recovery state, and the three most recent rollback snapshots/receipts (plus up to 20 logs) are retained under the private administrator-only directory:
 
     C:\Program Files\.ProtonVPNNativeFastPatch
 
-The native installer will refuse installations with custom user-level Modify permissions, including permissions on service executables. This is intentional: a writable privileged service installation is not a trustworthy elevation target. Do not bypass the check or blindly rewrite permissions. Restore the vendor installation's normal ACLs through an authorized repair procedure before attempting live installation. Use the read-only permission check to diagnose the initial root.
+- An interrupted transaction leaves a durable `pending.json` journal. The next run recovers before starting any new transaction (coordinating maintenance shutdown if services/client are running, and failing closed if a newer official version has already replaced the service target). Exit code `2` indicates that patching succeeded but the unelevated client failed its restart check.
 
 ### Maintenance shutdown and persistent Kill Switch
 
-Before stopping Proton VPN processes or services, the elevated worker attempts a dedicated maintenance shutdown handshake with the running client (`ProtonVPN-Maintenance-v1-Session-<id>`, restricted by DACL to `Administrators` and `SYSTEM`, connected with `TokenImpersonationLevel.Identification`) or falls back to custom SCM control code `128` on `ProtonVPN Service`. When an active VPN connection or armed Standard/Advanced Kill Switch is present, the service retains persistent WFP block filters before tearing down the tunnel, and the worker independently verifies live persistent IPv4 and IPv6 block filters in Proton's permanent WFP sublayer via `fwpuclnt.dll` before proceeding. If required persistent protection cannot be verified, patching aborts without modifying files or claiming protection is active. The client persists its active connection intent and preferred server/protocol for automatic reconnection after restart, while rollback or interrupted updates never release persistent WFP filters. When upgrading from an older client/service that does not yet support maintenance shutdown, the worker detects the legacy installation, verifies whether live persistent WFP filters exist, and warns explicitly when protection is not verified.
+Before stopping Proton VPN processes or services, the elevated worker attempts a dedicated maintenance shutdown handshake with the running client (`ProtonVPN-Maintenance-v1-Session-<id>`, DACL-restricted to `Administrators` and `SYSTEM`, connected with `TokenImpersonationLevel.Identification` and verified via `GetNamedPipeServerProcessId` against the authentic `v<Version>\ProtonVPN.Client.exe` image path and session ID) or falls back to custom SCM control code `128` on `ProtonVPN Service`. When an active VPN connection or armed Standard/Advanced Kill Switch is present, the service retains persistent WFP block filters before tearing down the tunnel, and the worker independently verifies live persistent IPv4 and IPv6 block filters in Proton's permanent WFP sublayer via `fwpuclnt.dll` before proceeding. If required persistent protection cannot be verified or the SCM maintenance control fails unexpectedly, patching aborts without modifying files or claiming protection is active. The client persists its active connection intent and preferred server/protocol for automatic reconnection after restart, while rollback or interrupted updates never release persistent WFP filters. When upgrading from an older client/service without maintenance-shutdown support, the worker detects the legacy installation, verifies whether live persistent WFP filters exist, and warns explicitly when protection is not verified.
+
+> **Legacy fallback note:** The attested `ProtonVPN-Custom-Patch-<Version>-Legacy.exe` SFX installer remains available as a fallback, but does not implement the native maintenance pipe or independent WFP verification. Use the default Native AOT installer whenever persistent Standard Kill Switch protection is enabled.
 
 ### Tests
 
-Non-elevated self-tests exercise the fixture copy engine, changed and unchanged locked files, dependency overlays, hashes, malformed paths, and rollback. The protected self-tests require an administrator and use a disposable private Program Files fixture; they cover elevated rollback, a separate worker exiting mid-transaction, durable recovery, hard links, unsafe ACLs, and preservation of inherited and explicit file-read permissions. They never stop or restart the real VPN.
-
-For non-elevated real-payload fixture testing, create an isolated copy under the current user's temp directory named fastpatch-fixture-* with a .fastpatch-fixture marker. Never copy live ServiceData.
-
-    ProtonVPN-FastPatch-Native-Preview.exe --apply-fixture <fixture-root>
-
-## Remaining release validation
-
-Native install is experimental until end-to-end installation, service shutdown/restart, and recovery are verified against a properly protected real VPN installation. Abrupt worker exit is tested; power-loss durability has not been certified. Native UI is a console confirmation and progress display, not a graphical installer. The existing production artifact and attestation flow are unchanged.
+- `--self-test` (non-elevated): runs all core unit tests (manifest/ZIP bounds, tampering, traversal, dependency overlays, service command parsing, older WireGuard compatibility, canonical path validation, WFP filter evaluation, maintenance coordinator fail-closed & spoof fallback) plus isolated temp fixture copy/lock/preflight/rollback tests.
+- `--self-test-protected` (elevated): runs all core unit tests plus disposable private Program Files fixture tests covering elevated rollback, mid-transaction crash worker recovery, exclusively locked files, hard links, file/dangling/directory symlinks, private inheritance protection, protected `D:P` DACLs with explicit Deny ACE ordering, unexpected new-file rollback rejection, and unsafe ACL rejection. Never stops or restarts the real VPN.

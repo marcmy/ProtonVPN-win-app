@@ -8,6 +8,84 @@ internal static class SelfTests
 {
     public static void Run()
     {
+        RunCoreTests();
+        RunFixtureTests();
+        Console.WriteLine("All native FastPatch self-tests passed.");
+    }
+
+    // Runs in both --self-test (unelevated) and --self-test-protected (elevated CI) so no unit tests are skipped on admin runners.
+    public static void RunCoreTests()
+    {
+        // Verify atomic handle-based check works on real Program Files in both unelevated and elevated contexts.
+        ProtectedPaths.Check(ProtectedPaths.ProgramFiles);
+
+        using var tampered = Build(tamper: true);
+        Reject(() => { using var _ = new Payload(tampered); }, "Tampered archive");
+        using var extra = Build(extra: true);
+        Reject(() => { using var _ = new Payload(extra); }, "Undeclared file");
+        using var duplicate = Build(duplicate: true);
+        Reject(() => { using var _ = new Payload(duplicate); }, "Case-insensitive duplicate");
+        using var unsafeArchive = Build(unsafePath: true);
+        Reject(() => { using var _ = new Payload(unsafeArchive); }, "Traversal");
+
+        foreach (string path in new[] { "../escape", "/root", "C:/file", "a:stream", "NUL.dll", "COM1.txt", "file. ", "a//b" })
+            Reject(() => Paths.Relative(path), path);
+
+        // Bounded manifest reader & decompressed-length verification
+        using (var oversized = new MemoryStream(new byte[128]))
+            Reject(() => _ = Payload.ReadUtf8Bounded(oversized, 64), "Oversized manifest stream");
+        using (var bomStream = new MemoryStream([0xEF, 0xBB, 0xBF, (byte)'{', (byte)'}']))
+            Check(Payload.ReadUtf8Bounded(bomStream, 64) == "{}", "BOM-prefixed manifest failed to decode.");
+        using (var overLength = new MemoryStream(Encoding.UTF8.GetBytes("abcdef")))
+            Reject(() => _ = Hashing.StreamAndLength(overLength, 4), "Decompressed stream exceeding declared size");
+
+        // DependencyOverlay: empty overlay leaves untouched baseline byte-identical, and optional asset sections may be omitted
+        var baselineJson = new JsonObject
+        {
+            ["runtimeTarget"] = new JsonObject { ["name"] = ".NETCoreApp,Version=v10.0/win-x64" },
+            ["targets"] = new JsonObject { [".NETCoreApp,Version=v10.0/win-x64"] = new JsonObject() },
+            ["libraries"] = new JsonObject()
+        }.ToJsonString();
+        var emptyOverlay = new JsonObject
+        {
+            ["graph"] = "service",
+            ["runtimeTarget"] = ".NETCoreApp,Version=v10.0/win-x64",
+            ["assets"] = new JsonObject { ["runtime"] = new JsonObject() }
+        };
+        byte[] mergedEmpty = DependencyOverlay.Merge(baselineJson, emptyOverlay);
+        Check(Encoding.UTF8.GetString(mergedEmpty) == baselineJson, "Empty dependency overlay unnecessarily mutated baseline deps.json.");
+
+        // Service command parsing & older stopped WireGuard version compatibility
+        string installRoot = @"C:\Program Files\Proton\VPN";
+        Check(VpnServices.ParseServiceExecutable("wg", "\"C:\\Program Files\\Proton\\VPN\\v5.1.10\\ProtonVPN.WireGuardService.exe\" \"C:\\Program Files\\Proton\\VPN\\v5.1.10\\ServiceData\\WireGuard\\ProtonVPN.conf\" \"udp\"")
+            .Equals(@"C:\Program Files\Proton\VPN\v5.1.10\ProtonVPN.WireGuardService.exe", StringComparison.OrdinalIgnoreCase),
+            "Quoted service command with arguments was not parsed.");
+        Check(VpnServices.ParseServiceExecutable("svc", @"C:\Program Files\Proton\VPN\v5.1.10\ProtonVPNService.exe")
+            .Equals(@"C:\Program Files\Proton\VPN\v5.1.10\ProtonVPNService.exe", StringComparison.OrdinalIgnoreCase),
+            "Exact unquoted service path was not parsed.");
+        Reject(() => _ = VpnServices.ParseServiceExecutable("bad", "\"C:\\unterminated"), "Unterminated service quote");
+        Check(VpnServices.IsStoppedSiblingWireGuardService(installRoot, @"C:\Program Files\Proton\VPN\v5.1.9\ProtonVPN.WireGuardService.exe", currentState: 1),
+            "Stopped older WireGuard service under InstallRoot should be safely skipped.");
+        Check(!VpnServices.IsStoppedSiblingWireGuardService(installRoot, @"C:\Program Files\Proton\VPN\v5.1.9\ProtonVPN.WireGuardService.exe", currentState: 4),
+            "Running older WireGuard service must not be skipped.");
+        Check(!VpnServices.IsStoppedSiblingWireGuardService(installRoot, @"C:\Temp\v5.1.9\ProtonVPN.WireGuardService.exe", currentState: 1),
+            "WireGuard service outside InstallRoot must not be skipped.");
+        Check(!VpnServices.IsStoppedSiblingWireGuardService(installRoot, @"C:\Program Files\Proton\VPN\v5.1.9\Evil.exe", currentState: 1),
+            "Non-WireGuard executable must not be skipped.");
+
+        // Canonical local executable path validation across UAC
+        Check(NativeInstaller.NormalizeLocalCanonicalExecutablePath(@"\\?\C:\Users\test\Downloads\ProtonVPN-Custom-Patch.exe")
+            .Equals(@"C:\Users\test\Downloads\ProtonVPN-Custom-Patch.exe", StringComparison.OrdinalIgnoreCase),
+            "Local canonical path normalization failed.");
+        Reject(() => _ = NativeInstaller.NormalizeLocalCanonicalExecutablePath(@"\\?\UNC\server\share\patch.exe"), "UNC extended path");
+        Reject(() => _ = NativeInstaller.NormalizeLocalCanonicalExecutablePath(@"\\server\share\patch.exe"), "UNC path");
+        Reject(() => _ = NativeInstaller.NormalizeLocalCanonicalExecutablePath(@"relative\patch.exe"), "Relative executable path");
+
+        RunWfpAndMaintenanceSelfTests();
+    }
+
+    private static void RunFixtureTests()
+    {
         string root = Path.Combine(Path.GetTempPath(), "fastpatch-fixture-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
         try
@@ -62,26 +140,21 @@ internal static class SelfTests
                     target["ProtonVPN.FastPatch.Runtime/1.0.0"]!["runtime"]!["OlderOverlay.dll"] != null &&
                     target["ProtonVPN.FastPatch.Runtime/1.0.0"]!["runtime"]!["Changed.dll"] != null, "Dependency merge lost unrelated assets.");
                 Check(PatchEngine.Plan(payload, root).Changed.Count == 0, "Reapplication was not a no-op.");
+                using (File.Open(changed, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                {
+                    Check(PatchEngine.TryPlanPreflight(payload, root, out var preflight) && preflight is { Changed.Count: 0 },
+                        "Preflight no-op check failed while target file was open with ReadWrite sharing.");
+                }
             }
-            using var tampered = Build(tamper: true);
-            Reject(() => { using var _ = new Payload(tampered); }, "Tampered archive");
-            using var extra = Build(extra: true);
-            Reject(() => { using var _ = new Payload(extra); }, "Undeclared file");
-            using var duplicate = Build(duplicate: true);
-            Reject(() => { using var _ = new Payload(duplicate); }, "Case-insensitive duplicate");
-            using var unsafeArchive = Build(unsafePath: true);
-            Reject(() => { using var _ = new Payload(unsafeArchive); }, "Traversal");
-            foreach (string path in new[] { "../escape", "/root", "C:/file", "a:stream", "NUL.dll", "COM1.txt", "file. ", "a//b" })
-                Reject(() => Paths.Relative(path), path);
             Reject(() => FixtureGuard.Assert(Path.GetPathRoot(root)!), "Non-fixture root");
-            RunWfpAndMaintenanceSelfTests();
-            Console.WriteLine("All native FastPatch self-tests passed.");
         }
         finally { Directory.Delete(root, recursive: true); }
     }
 
     private static void RunWfpAndMaintenanceSelfTests()
     {
+        Check(WindowsMaintenanceTransport.PipeReadTimeoutMs >= 25000, "Maintenance pipe read timeout must exceed server disconnect timeout.");
+
         Guid provider = WfpVerifier.ProtonPermanentProviderGuid;
         Guid sublayer = WfpVerifier.ProtonPermanentSublayerGuid;
 
@@ -164,6 +237,27 @@ internal static class SelfTests
         Check(!disarmedPrep.ShouldAbort && !disarmedPrep.IsPersistentProtectionVerified && !disarmedPrep.TunnelWasTornDownForMaintenance,
             "Disarmed Standard KS maintenance preparation should proceed without falsely claiming protection.");
 
+        // Coordinator: rejected/spoofed pipe (PipeAvailable=false) falls through to SCM control 128 and verifies live WFP
+        var spoofFallbackCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [1],
+                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "Rejected maintenance pipe"),
+                controlOutcome: ServiceControlOutcome.Succeeded),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        MaintenancePreparationResult spoofFallbackPrep = spoofFallbackCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(!spoofFallbackPrep.ShouldAbort && !spoofFallbackPrep.UsedClientPipe && spoofFallbackPrep.UsedServiceControl && spoofFallbackPrep.IsPersistentProtectionVerified,
+            "Rejected/spoofed pipe must fall through to SCM control 128.");
+
+        // Coordinator: unexpected SCM control failure must abort fail-closed
+        var failedControlCoordinator = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport(
+                sessions: [],
+                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, null),
+                controlOutcome: ServiceControlOutcome.Failed),
+            new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        MaintenancePreparationResult failedControlPrep = failedControlCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
+        Check(failedControlPrep.ShouldAbort, "Unexpected SCM maintenance control failure must abort fail-closed.");
+
         // Coordinator: legacy client/service (no pipe + ERROR_INVALID_SERVICE_CONTROL) -> warns and does not falsely claim protection
         var legacyUnprotectedCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
@@ -198,7 +292,7 @@ internal static class SelfTests
         ServiceControlOutcome controlOutcome) : IMaintenanceTransport
     {
         public int[] GetRunningClientSessionIds(string versionRoot) => sessions;
-        public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason) => handshake;
+        public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason) => handshake;
         public bool WaitForClientExit(string versionRoot, TimeSpan timeout) => true;
         public ServiceControlOutcome SendServiceMaintenanceControl() => controlOutcome;
         public void WaitAfterServiceControl(TimeSpan delay) { }

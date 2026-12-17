@@ -88,6 +88,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts/logs | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/ProtonVPN.Client.Patch | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/Installer | Out-Null
+          New-Item -ItemType Directory -Force -Path artifacts/LegacyInstaller | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/launcher-build-output | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/runtime-dependency-output | Out-Null
           New-Item -ItemType Directory -Force -Path artifacts/upstream-baseline | Out-Null
@@ -292,7 +293,7 @@ jobs:
             -BaselinePackagesPath artifacts/upstream-baseline/Directory.Packages.props `
             -UpstreamBaseCommit $env:UPSTREAM_BASE_COMMIT
 
-      - name: Package versioned patch artifacts
+      - name: Package versioned patch payload and legacy fallback installer
         id: package
         env:
           BUILD_MODE: ${{ github.event_name == 'pull_request' && 'both' || inputs.build_mode }}
@@ -306,7 +307,18 @@ jobs:
             -TargetVersion $env:TARGET_VERSION `
             -SourceCommit $env:SOURCE_COMMIT `
             -SourceRef $env:SOURCE_REF `
-            -WorkflowRunId $env:WORKFLOW_RUN_ID
+            -WorkflowRunId $env:WORKFLOW_RUN_ID `
+            -InstallerDirectory artifacts/LegacyInstaller `
+            -InstallerFileName "ProtonVPN-Custom-Patch-$env:TARGET_VERSION-Legacy.exe"
+
+      - name: Build default Native AOT FastPatch installer
+        env:
+          TARGET_VERSION: ${{ steps.app-version.outputs.target_version }}
+        run: |
+          ./scripts/Build-NativeFastPatch.ps1 `
+            -PatchPath artifacts/ProtonVPN.Client.Patch `
+            -OutputDirectory artifacts/Installer `
+            -OutputFileName "ProtonVPN-Custom-Patch-$env:TARGET_VERSION.exe"
 
       - name: Upload PR raw patch artifact
         if: github.event_name == 'pull_request'
@@ -317,12 +329,21 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-      - name: Upload PR installer artifact
+      - name: Upload PR default Native installer artifact
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: protonvpn-custom-patch-installer-${{ steps.app-version.outputs.target_version }}-pr-${{ github.event.pull_request.number }}
           path: artifacts/Installer/*.exe
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload PR legacy fallback installer artifact
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: protonvpn-custom-patch-installer-legacy-${{ steps.app-version.outputs.target_version }}-pr-${{ github.event.pull_request.number }}
+          path: artifacts/LegacyInstaller/*.exe
           if-no-files-found: error
           retention-days: 3
 
@@ -335,12 +356,21 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload installer artifact
+      - name: Upload default Native installer artifact
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: protonvpn-custom-patch-installer-${{ steps.app-version.outputs.target_version }}-${{ inputs.build_mode }}
           path: artifacts/Installer/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload legacy fallback installer artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: protonvpn-custom-patch-installer-legacy-${{ steps.app-version.outputs.target_version }}-${{ inputs.build_mode }}
+          path: artifacts/LegacyInstaller/*.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -362,40 +392,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  native-preview:
-    name: Experimental Native AOT FastPatch preview
-    if: github.event_name == 'pull_request'
-    needs: pipeline
-    runs-on: windows-latest
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Checkout source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install .NET SDK
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          global-json-file: global.json
-      - name: Download complete patch payload
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: protonvpn-client-patch-${{ needs.pipeline.outputs.target_version }}-pr-${{ github.event.pull_request.number }}
-          path: artifacts/ProtonVPN.Client.Patch
-      - name: Publish native preview
-        run: ./scripts/Build-NativeFastPatch.ps1 -PatchPath artifacts/ProtonVPN.Client.Patch -OutputDirectory artifacts/NativeFastPatch
-      - name: Upload experimental Native AOT FastPatch preview
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: protonvpn-fastpatch-native-preview-${{ needs.pipeline.outputs.target_version }}-pr-${{ github.event.pull_request.number }}
-          path: artifacts/NativeFastPatch/ProtonVPN-FastPatch-Native-Preview.exe
-          if-no-files-found: error
-          retention-days: 3
-
   attest:
     name: Attest patch artifacts
     if: github.event_name == 'workflow_dispatch'
@@ -416,11 +412,25 @@ jobs:
           name: protonvpn-client-patch-${{ needs.pipeline.outputs.target_version }}-${{ needs.pipeline.outputs.build_mode }}
           path: artifacts-to-attest/raw-patch
 
-      - name: Download installer artifact
+      - name: Download default Native installer artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: protonvpn-custom-patch-installer-${{ needs.pipeline.outputs.target_version }}-${{ needs.pipeline.outputs.build_mode }}
           path: artifacts-to-attest/installer
+
+      - name: Download legacy fallback installer artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: protonvpn-custom-patch-installer-legacy-${{ needs.pipeline.outputs.target_version }}-${{ needs.pipeline.outputs.build_mode }}
+          path: artifacts-to-attest/legacy-installer
+
+      - name: Verify attestation subjects are present
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s artifacts-to-attest/raw-patch/patch-manifest.json
+          test "$(find artifacts-to-attest/installer -maxdepth 1 -type f -name '*.exe' | wc -l)" -eq 1
+          test "$(find artifacts-to-attest/legacy-installer -maxdepth 1 -type f -name '*.exe' | wc -l)" -eq 1
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -428,3 +438,4 @@ jobs:
           subject-path: |
             artifacts-to-attest/raw-patch/patch-manifest.json
             artifacts-to-attest/installer/*.exe
+            artifacts-to-attest/legacy-installer/*.exe

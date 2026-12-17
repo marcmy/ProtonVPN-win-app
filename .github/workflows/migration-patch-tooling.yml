@@ -10,6 +10,8 @@ on:
       - '.github/scripts/**'
       - 'scripts/Install-ProtonVPN*.ps1'
       - scripts/New-ProtonVPNPatchSfx.ps1
+      - scripts/Build-NativeFastPatch.ps1
+      - 'tools/FastPatch.Native/**'
   pull_request:
     paths-ignore:
       - '**/*.md'
@@ -59,3 +61,35 @@ jobs:
 
       - name: Test complete patch and secure staging
         run: ./.github/scripts/test-complete-fast-patch.ps1
+
+      - name: Test Native AOT FastPatch publish and protected self-tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $publishDir = Join-Path ([IO.Path]::GetTempPath()) ('fastpatch-native-ci-' + [Guid]::NewGuid().ToString('N'))
+          try {
+            dotnet publish tools/FastPatch.Native/FastPatch.Native.csproj -c Release -r win-x64 -o $publishDir -v:minimal
+            if ($LASTEXITCODE -ne 0) { throw "Native AOT publish failed: $LASTEXITCODE" }
+            $exe = Join-Path $publishDir 'ProtonVPN.FastPatch.Native.exe'
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            $opt = $pe + 24
+            $numSec = [BitConverter]::ToUInt16($bytes, $pe + 6)
+            $optSize = [BitConverter]::ToUInt16($bytes, $pe + 20)
+            $lcRva = [BitConverter]::ToUInt32($bytes, $opt + 112 + 80)
+            $lcOff = -1
+            for ($i = 0; $i -lt $numSec; $i++) {
+              $o = $opt + $optSize + ($i * 40)
+              $va = [BitConverter]::ToUInt32($bytes, $o + 12)
+              $span = [Math]::Max([BitConverter]::ToUInt32($bytes, $o + 8), [BitConverter]::ToUInt32($bytes, $o + 16))
+              if ($lcRva -ge $va -and $lcRva -lt ($va + $span)) { $lcOff = [int]([BitConverter]::ToUInt32($bytes, $o + 20) + ($lcRva - $va)); break }
+            }
+            $flags = [BitConverter]::ToUInt16($bytes, $lcOff + 0x4E)
+            if (($flags -band 0x0800) -ne 0x0800) {
+              throw "Expected DependentLoadFlags 0x0800; found 0x$($flags.ToString('X4'))."
+            }
+            Write-Host "Verified Native AOT PE DependentLoadFlags=0x$($flags.ToString('X4'))."
+            & $exe --self-test-protected
+            if ($LASTEXITCODE -ne 0) { throw "Protected native self-tests failed: $LASTEXITCODE" }
+          } finally {
+            Remove-Item -LiteralPath $publishDir -Recurse -Force -ErrorAction SilentlyContinue
+          }

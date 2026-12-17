@@ -261,7 +261,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Path $OutputPath -Parent)
     & $completePackager `
         -BuildMode client `
         -TargetVersion '5.1.8' `
-        -SourceCommit '0123456789abcdef' `
+        -SourceCommit ('0123456789abcdef' * 2 + '01234567') `
         -SourceRef 'test/complete-runtime' `
         -WorkflowRunId '4321' `
         -BinDirectory $binDir `
@@ -271,11 +271,44 @@ New-Item -ItemType Directory -Force -Path (Split-Path -Path $OutputPath -Parent)
         -RuntimeDependencyMetadataPath $RuntimeFixture.Metadata `
         -PatchDirectory $patchDir `
         -InstallerDirectory $installerDir `
+        -InstallerFileName 'ProtonVPN-Custom-Patch-5.1.8-Legacy.exe' `
         -BasePackagerPath $basePackager `
         -BuilderPath $builder `
         -BaseInstallerScriptPath $baseInstallerScript `
         -CompleteInstallerScriptPath $completeInstallerScript `
         -InstallerLauncherPath $installerLauncher
+
+    Assert-Condition (Test-Path -LiteralPath (Join-Path $installerDir 'ProtonVPN-Custom-Patch-5.1.8-Legacy.exe') -PathType Leaf) `
+        'Complete packager did not respect custom InstallerFileName for legacy fallback output.'
+    Assert-Condition (-not (Test-Path -LiteralPath (Join-Path $installerDir 'ProtonVPN-Custom-Patch-5.1.8.exe'))) `
+        'Complete packager left default filename behind when custom InstallerFileName was requested.'
+
+    $unsafeFileNameRejected = $false
+    try {
+        & $completePackager `
+            -BuildMode client `
+            -TargetVersion '5.1.8' `
+            -SourceCommit ('0123456789abcdef' * 2 + '01234567') `
+            -SourceRef 'test/complete-runtime' `
+            -WorkflowRunId '4321' `
+            -BinDirectory $binDir `
+            -ClientOutputDirectory $clientDir `
+            -ApplicationLauncherOutputDirectory $launcherDir `
+            -RuntimeDependencyOutputDirectory $RuntimeFixture.Stage `
+            -RuntimeDependencyMetadataPath $RuntimeFixture.Metadata `
+            -PatchDirectory (Join-Path $fixture 'unsafe-name-patch') `
+            -InstallerDirectory (Join-Path $fixture 'unsafe-name-installer') `
+            -InstallerFileName '..\escape.exe' `
+            -BasePackagerPath $basePackager `
+            -BuilderPath $builder `
+            -BaseInstallerScriptPath $baseInstallerScript `
+            -CompleteInstallerScriptPath $completeInstallerScript `
+            -InstallerLauncherPath $installerLauncher
+    }
+    catch {
+        if ($_.Exception.Message -like '*InstallerFileName must be a simple .exe filename*') { $unsafeFileNameRejected = $true } else { throw }
+    }
+    Assert-Condition $unsafeFileNameRejected 'Complete packager accepted a path-traversal InstallerFileName.'
 
     $manifest = Get-Content -LiteralPath (Join-Path $patchDir 'patch-manifest.json') -Raw | ConvertFrom-Json
     Assert-Condition ([int] $manifest.schemaVersion -eq 2) 'Complete FastPatch did not upgrade to manifest schema v2.'
@@ -492,9 +525,51 @@ function Test-InstallerLifecycleContracts {
     Assert-Condition ($content.Contains("Base installer did not leave the previously running Proton VPN Client active; restarting it now.")) `
         'Complete FastPatch is missing its client restart fallback.'
 }
+function Test-NativeFastPatchDefaultContracts {
+    $fastPatchWorkflow = Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/windows-client-fast-patch.yml') -Raw
+    $futureWorkflow = Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/future-version-patch.yml') -Raw
+    $toolingWorkflow = Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/migration-patch-tooling.yml') -Raw
+    $codeqlWorkflow = Get-Content -LiteralPath (Join-Path $repositoryRoot '.github/workflows/codeql.yml') -Raw
+    $nativeBuildScript = Get-Content -LiteralPath (Join-Path $repositoryRoot 'scripts/Build-NativeFastPatch.ps1') -Raw
+    $nativeProject = Get-Content -LiteralPath (Join-Path $repositoryRoot 'tools/FastPatch.Native/FastPatch.Native.csproj') -Raw
+
+    Assert-Condition ($nativeProject.Contains('/DEPENDENTLOADFLAG:0x800')) `
+        'FastPatch.Native.csproj must link with /DEPENDENTLOADFLAG:0x800 to restrict static IAT DLL loading to System32.'
+    Assert-Condition ($nativeBuildScript.Contains('Assert-DependentLoadSearchSystem32')) `
+        'Build-NativeFastPatch.ps1 must verify PE DependentLoadFlags before publishing.'
+
+    foreach ($workflowInfo in @(
+        @{ Name = 'windows-client-fast-patch.yml'; Content = $fastPatchWorkflow },
+        @{ Name = 'future-version-patch.yml'; Content = $futureWorkflow }
+    )) {
+        Assert-Condition ($workflowInfo.Content.Contains('Build-NativeFastPatch.ps1')) `
+            "$($workflowInfo.Name) must build the default Native AOT FastPatch installer."
+        Assert-Condition ($workflowInfo.Content.Contains('protonvpn-custom-patch-installer-legacy-')) `
+            "$($workflowInfo.Name) must retain the legacy fallback installer artifact."
+        Assert-Condition ($workflowInfo.Content.Contains('artifacts-to-attest/installer/*.exe') -and
+            $workflowInfo.Content.Contains('artifacts-to-attest/legacy-installer/*.exe')) `
+            "$($workflowInfo.Name) must attest both the default Native installer and the legacy fallback installer."
+    }
+
+    Assert-Condition ($toolingWorkflow.Contains('tools/FastPatch.Native/**') -and $toolingWorkflow.Contains('--self-test-protected')) `
+        'migration-patch-tooling.yml must cover Native FastPatch changes and run protected self-tests.'
+    Assert-Condition ($codeqlWorkflow.Contains('tools/FastPatch.Native/FastPatch.Native.csproj')) `
+        'codeql.yml must compile and analyze FastPatch.Native.csproj.'
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $isAdmin = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } finally { $identity.Dispose() }
+    $nativeTestFlag = if ($isAdmin) { '--self-test-protected' } else { '--self-test' }
+    & dotnet run --project (Join-Path $repositoryRoot 'tools/FastPatch.Native/FastPatch.Native.csproj') -- $nativeTestFlag
+    Assert-Condition ($LASTEXITCODE -eq 0) "Native FastPatch self-tests ($nativeTestFlag) failed."
+    Write-Host 'Native FastPatch default-installer and workflow contract tests passed.'
+}
+
 New-Item -ItemType Directory -Force -Path $testRoot | Out-Null
 try {
     Test-InstallerLifecycleContracts
+    Test-NativeFastPatchDefaultContracts
     Test-DependencyManifestRuntimeProbing
     & (Join-Path $PSScriptRoot 'test-fast-patch-secure-staging.ps1')
     if ($LASTEXITCODE -ne 0) {

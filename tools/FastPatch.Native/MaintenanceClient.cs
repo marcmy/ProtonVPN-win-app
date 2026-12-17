@@ -1,7 +1,9 @@
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json.Nodes;
+using Microsoft.Win32.SafeHandles;
 
 namespace ProtonVPN.FastPatch.Native;
 
@@ -27,7 +29,7 @@ internal sealed record MaintenancePreparationResult(
 internal interface IMaintenanceTransport
 {
     int[] GetRunningClientSessionIds(string versionRoot);
-    MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason);
+    MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason);
     bool WaitForClientExit(string versionRoot, TimeSpan timeout);
     ServiceControlOutcome SendServiceMaintenanceControl();
     void WaitAfterServiceControl(TimeSpan delay);
@@ -36,7 +38,7 @@ internal interface IMaintenanceTransport
 internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaintenanceTransport
 {
     private const int PipeConnectTimeoutMs = 5000;
-    private const int PipeReadTimeoutMs = 15000;
+    internal const int PipeReadTimeoutMs = 25000;
 
     public int[] GetRunningClientSessionIds(string versionRoot) =>
         VpnProcesses.GetRunningClientSessionIds(versionRoot);
@@ -50,7 +52,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
     public void WaitAfterServiceControl(TimeSpan delay) =>
         Thread.Sleep(delay);
 
-    public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(int sessionId, string reason)
+    public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason)
     {
         string pipeName = $"ProtonVPN-Maintenance-v1-Session-{sessionId}";
         try
@@ -64,6 +66,23 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 TokenImpersonationLevel.Identification);
 
             client.Connect(PipeConnectTimeoutMs);
+
+            // Bind the pipe endpoint to the authentic ProtonVPN.Client.exe binary in the target
+            // installation directory so a same-user process cannot squat the pipe and spoof responses.
+            string expectedClientExe = Path.Combine(versionRoot, "ProtonVPN.Client.exe");
+            if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint serverPid) ||
+                !VpnProcesses.TryVerifyProcessIdentity(serverPid, expectedClientExe, sessionId))
+            {
+                Console.Error.WriteLine($"Warning: Ignoring maintenance pipe '{pipeName}' owned by an unexpected process (PID {serverPid}).");
+                return new MaintenanceHandshakeResult(
+                    PipeAvailable: false,
+                    Accepted: false,
+                    WasConnectionActive: false,
+                    WasKillSwitchArmed: false,
+                    KillSwitchMode: string.Empty,
+                    IsPersistentProtectionVerified: false,
+                    Error: $"Rejected maintenance pipe '{pipeName}' owned by unexpected PID {serverPid}.");
+            }
 
             var payload = new JsonObject
             {
@@ -145,6 +164,10 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                 Error: ex.Message);
         }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
 }
 
 internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IWfpVerifier wfpVerifier)
@@ -159,7 +182,7 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             MaintenanceHandshakeResult? matched = null;
             foreach (int sessionId in sessions)
             {
-                MaintenanceHandshakeResult attempt = transport.TryRequestClientMaintenanceShutdown(sessionId, "fastpatch");
+                MaintenanceHandshakeResult attempt = transport.TryRequestClientMaintenanceShutdown(versionRoot, sessionId, "fastpatch");
                 if (attempt.PipeAvailable)
                 {
                     matched = attempt;
@@ -257,6 +280,19 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
                     TunnelWasTornDownForMaintenance: false,
                     IsPersistentProtectionVerified: legacyWfp.IsVerified,
                     StatusSummary: summary);
+            }
+
+            if (controlOutcome == ServiceControlOutcome.Failed)
+            {
+                return new MaintenancePreparationResult(
+                    ShouldAbort: true,
+                    AbortReason: "Aborting patch: ProtonVPN Service maintenance shutdown control command failed unexpectedly.",
+                    UsedClientPipe: false,
+                    UsedServiceControl: true,
+                    IsLegacyInstallation: false,
+                    TunnelWasTornDownForMaintenance: false,
+                    IsPersistentProtectionVerified: false,
+                    StatusSummary: "Service maintenance shutdown command failed.");
             }
         }
 
