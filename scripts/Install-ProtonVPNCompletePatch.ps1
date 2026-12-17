@@ -600,9 +600,9 @@ try {
     }
 }
 
-if ($exitCode -ne 0) {
-    throw "Trusted staged FastPatch child failed with exit code $exitCode."
-}
+# The child has already reported its failure and retained its log. Preserve its
+# exit status without printing a duplicate exception after the closing prompt.
+exit $exitCode
 '@
 
     $result = $template

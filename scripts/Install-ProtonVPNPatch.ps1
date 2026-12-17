@@ -604,9 +604,9 @@ try {
     }
 }
 
-if ($exitCode -ne 0) {
-    throw "Trusted staged FastPatch child failed with exit code $exitCode."
-}
+# The child has already reported its failure and retained its log. Preserve its
+# exit status without printing a duplicate exception after the closing prompt.
+exit $exitCode
 '@
 
     $result = $template
@@ -1210,6 +1210,77 @@ function Invoke-Robocopy {
     }
 }
 
+function Get-PatchCopyPlan {
+    param(
+        [Parameter(Mandatory = $true)] [string] $PayloadRoot,
+        [Parameter(Mandatory = $true)] [string] $TargetDirectory,
+        [Parameter(Mandatory = $true)] $Manifest
+    )
+
+    # Include the manifest itself, as the former Robocopy overlay did.
+    $entries = @($Manifest.files) + @([pscustomobject]@{
+        path = 'patch-manifest.json'
+        sha256 = Get-Sha256HexFromFile -Path (Join-Path $PayloadRoot 'patch-manifest.json')
+    })
+    $targetRoot = [IO.Path]::GetFullPath($TargetDirectory).TrimEnd('\', '/')
+    $rootItem = Get-Item -LiteralPath $targetRoot -Force -ErrorAction Stop
+    if (($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Unsafe patch target directory: $targetRoot"
+    }
+    $unchanged = 0
+    foreach ($entry in $entries) {
+        $relative = ([string] $entry.path).Replace('/', '\')
+        if ([IO.Path]::GetFileName($relative) -in @('Install-ProtonVPNPatch.ps1', 'Install-ProtonVPNPatch.cmd', 'payload.zip')) { continue }
+        $destination = [IO.Path]::GetFullPath((Join-Path $targetRoot $relative))
+        if (-not $destination.StartsWith($targetRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Unsafe patch destination: $relative"
+        }
+        $parent = $destination
+        while (-not $parent.Equals($targetRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            $item = Get-Item -LiteralPath $parent -Force -ErrorAction SilentlyContinue
+            if ($null -ne $item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Unsafe reparse point in patch destination: $parent"
+            }
+            $parent = Split-Path -Parent $parent
+        }
+        $expectedHash = [string] $entry.sha256
+        if (Test-Path -LiteralPath $destination -PathType Leaf) {
+            if ((Get-Sha256HexFromFile -Path $destination).Equals($expectedHash, [StringComparison]::OrdinalIgnoreCase)) {
+                $unchanged++
+                continue
+            }
+            # Check changed files without truncating or modifying them.
+            try {
+                $stream = [IO.File]::Open($destination, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                $stream.Dispose()
+            } catch {
+                throw "Cannot update '$relative': destination is locked or not writable. Close Proton VPN and retry. $($_.Exception.Message)"
+            }
+        } elseif (Test-Path -LiteralPath $destination) {
+            throw "Patch destination is not a file: $relative"
+        }
+        [pscustomobject]@{
+            Source = Join-Path $PayloadRoot $relative
+            Destination = $destination
+            RelativePath = $relative
+            Hash = $expectedHash
+        }
+    }
+    Write-Host "Skipping $unchanged byte-identical patch files."
+}
+
+function Install-PatchCopyPlan {
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [object[]] $Plan)
+    foreach ($file in $Plan) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file.Destination) | Out-Null
+        Copy-Item -LiteralPath $file.Source -Destination $file.Destination -Force -ErrorAction Stop
+        if (-not (Get-Sha256HexFromFile -Path $file.Destination).Equals($file.Hash, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Installed patch file hash mismatch: $($file.RelativePath)"
+        }
+    }
+    Write-Host "Installed $($Plan.Count) changed or new patch files."
+}
+
 function Restore-TrustedVersionBackup {
     param(
         [Parameter(Mandatory = $true)] [string] $TrustedRollbackDirectory,
@@ -1287,9 +1358,8 @@ function Stop-ProtonProcessesForTarget {
             }
 
             Stop-Process -Id $process.Id -Force -ErrorAction Stop
-            try {
-                $process.WaitForExit(5000)
-            } catch {
+            if (-not $process.WaitForExit(10000)) {
+                throw "Proton VPN process $($process.Id) did not terminate."
             }
         }
     }
@@ -1519,6 +1589,10 @@ try {
 
         Write-Host 'Stopping Proton VPN services...'
         Stop-ProtonServices -Services $services
+        # Check again after services have stopped; never copy while changed files are locked.
+        $clientWasRunningAfterStop = Stop-ProtonProcessesForTarget -TargetDirectory $targetDirectory
+        $clientWasRunning = $clientWasRunning -or $clientWasRunningAfterStop
+        $copyPlan = @(Get-PatchCopyPlan -PayloadRoot $payloadRoot -TargetDirectory $targetDirectory -Manifest $manifest)
 
         # ServiceData contains live settings and access-restricted WireGuard key material.
         # Patch payloads cannot target it, so preserve it in place across backup and rollback.
@@ -1545,10 +1619,7 @@ try {
         $backupCompleted = $true
 
         Write-Host 'Applying patch files...'
-        Invoke-Robocopy `
-            -Source $payloadRoot `
-            -Destination $targetDirectory `
-            -ExcludedFiles @('Install-ProtonVPNPatch.ps1', 'Install-ProtonVPNPatch.cmd', 'payload.zip')
+        Install-PatchCopyPlan -Plan $copyPlan
 
         $installCompleted = $true
         Write-Host 'Patch installed successfully.' -ForegroundColor Green
