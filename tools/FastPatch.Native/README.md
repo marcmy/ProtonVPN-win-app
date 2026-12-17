@@ -39,7 +39,7 @@ The native installer intentionally refuses installations with non-administrative
 
     C:\Program Files\.ProtonVPNNativeFastPatch
 
-- An interrupted transaction leaves a durable `pending.json` journal. The next run recovers before starting any new transaction (coordinating maintenance shutdown if services/client are running, and failing closed if a newer official version has already replaced the service target). Exit code `2` indicates that patching succeeded but the unelevated client failed its restart check.
+- A durable `pending.json` journal records restart intent before maintenance shutdown and verified protection requirements before any file mutation. An interrupted transaction leaves this journal available for recovery. The next run recovers before starting any new transaction (coordinating maintenance shutdown if services/client are running, and failing closed if a newer official version has already replaced the service target). Exit code `2` indicates that patching succeeded but the unelevated client failed its restart check.
 
 ### Maintenance shutdown and persistent Kill Switch
 

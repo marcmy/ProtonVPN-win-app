@@ -164,7 +164,13 @@ internal static class NativeInstaller
             using (recoveryServices)
             {
                 string[] servicesToRestore = prior.RunningServices;
-                if (!prior.Committed)
+                if (prior.IsNegotiating)
+                {
+                    // Maintenance may have disconnected the tunnel before its acknowledgement
+                    // was journaled. No files were changed; never restart a stopped tunnel helper.
+                    servicesToRestore = servicesToRestore.Where(name => name != VpnServices.WireGuard).ToArray();
+                }
+                else if (prior.NeedsFileRollback)
                 {
                     string[] recoveryRunning = recoveryServices.Running();
                     var recoveryCoordinator = new MaintenanceCoordinator(new WindowsMaintenanceTransport(recoveryServices), new WfpVerifier());
@@ -190,6 +196,8 @@ internal static class NativeInstaller
                     _ = VpnProcesses.Stop(root, prior.Version, stopWatchdog: true, skipGracefulClientClose: true);
                     if (recoveryMaintenance is not null)
                         recoveryCoordinator.VerifyAfterStop(recoveryMaintenance);
+                    if (prior.RequiresPersistentProtection)
+                        recoveryCoordinator.VerifyRequiredProtection();
                     prior.Rollback();
                 }
                 recoveryServices.Restore(servicesToRestore);
@@ -219,26 +227,24 @@ internal static class NativeInstaller
         restartClient |= VpnProcesses.IsClientRunning(versionRoot);
         var running = services.Running();
 
+        // Record restart intent before the first action that may disconnect or close the client.
+        var tx = NativeTransaction.Begin(root, state, payload.Version, running, restartClient, negotiating: true);
         var maintenanceCoordinator = new MaintenanceCoordinator(new WindowsMaintenanceTransport(services), new WfpVerifier());
-        MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running);
-        Console.WriteLine(maintenance.StatusSummary);
-        if (maintenance.ShouldAbort)
-        {
-            Console.Error.WriteLine(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
-            return 1;
-        }
-
-        if (maintenance.TunnelWasTornDownForMaintenance)
-        {
-            // Avoid restarting an orphaned WireGuard tunnel service before the client reconnects cleanly.
-            running = running
-                .Where(name => !name.Equals(VpnServices.WireGuard, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-        }
-
-        var tx = NativeTransaction.Begin(root, state, payload.Version, running, restartClient);
         try
         {
+            MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running);
+            Console.WriteLine(maintenance.StatusSummary);
+            if (maintenance.ShouldAbort)
+                throw new IOException(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
+
+            if (maintenance.TunnelWasTornDownForMaintenance)
+            {
+                // Avoid restarting an orphaned WireGuard tunnel service before the client reconnects cleanly.
+                running = running
+                    .Where(name => !name.Equals(VpnServices.WireGuard, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+            }
+            tx.RecordMaintenance(running, maintenance.IsPersistentProtectionVerified);
             _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: false, skipGracefulClientClose: true);
             services.Stop();
             _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: true, skipGracefulClientClose: true);
@@ -255,14 +261,18 @@ internal static class NativeInstaller
             {
                 // Reload the durable state instead of trusting an in-memory commit flag.
                 var pending = NativeTransaction.Open(root, state) ?? throw new IOException("Recovery journal is missing.");
-                if (!pending.Committed)
+                if (pending.NeedsFileRollback)
                 {
                     _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: false, skipGracefulClientClose: true);
                     services.Stop();
                     _ = VpnProcesses.Stop(root, payload.Version, stopWatchdog: true, skipGracefulClientClose: true);
                     pending.Rollback();
                 }
-                services.Restore(pending.RunningServices);
+                // If maintenance was rejected or interrupted before file preparation,
+                // leave any surviving connection alone and restore only the main service if needed.
+                services.Restore(pending.IsNegotiating
+                    ? pending.RunningServices.Where(name => name != VpnServices.WireGuard)
+                    : pending.RunningServices);
                 pending.Finish();
             }
             catch (Exception recovery)

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -164,8 +164,6 @@ internal partial class VpnService : ServiceBase
     internal void HandleMaintenanceShutdownCommand()
     {
         _logger.Info<AppServiceStopLog>("Received maintenance shutdown custom service control command.");
-        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
-
         try
         {
             using CancellationTokenSource cts = new(TimeSpan.FromSeconds(15));
@@ -173,6 +171,7 @@ internal partial class VpnService : ServiceBase
                 .PrepareMaintenanceShutdownAsync("service-control", cts.Token)
                 .GetAwaiter()
                 .GetResult();
+            _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
             _logger.Info<AppServiceStopLog>(
                 $"Maintenance shutdown command completed (Active: {result.WasConnectionActive}, Armed: {result.WasKillSwitchArmed}, Mode: {result.KillSwitchMode}, Verified: {result.IsPersistentProtectionVerified}).");
         }

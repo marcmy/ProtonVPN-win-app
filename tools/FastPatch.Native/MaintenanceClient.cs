@@ -341,6 +341,11 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
     {
         if (!preparation.IsPersistentProtectionVerified)
             return; // Explicitly disarmed/Off or legacy compatibility path, never claimed protected.
+        VerifyRequiredProtection();
+    }
+
+    internal void VerifyRequiredProtection()
+    {
         WfpVerificationResult result = wfpVerifier.VerifyProtonPersistentBlock();
         if (!result.QuerySucceeded || !result.IsVerified)
             throw new IOException("Persistent kill-switch protection was lost during service shutdown. Refusing to modify patch files. " +

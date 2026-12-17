@@ -468,6 +468,40 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
+    public async Task MaintenanceShutdown_CancelledDuringPreparation_DoesNotStopTunnel()
+    {
+        using CancellationTokenSource cts = new();
+        IVpnStateSideEffects sideEffects = Substitute.For<IVpnStateSideEffects>();
+        sideEffects.KillSwitchMode.Returns(KillSwitchMode.Soft);
+        sideEffects.IsKillSwitchArmed.Returns(true);
+        sideEffects.PrepareForShutdown(Arg.Any<VpnState>(), DisconnectionIntent.Maintenance).Returns(_ =>
+        {
+            cts.Cancel();
+            return true;
+        });
+        sideEffects.VerifyPersistentProtectionActive().Returns(true);
+        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
+        VpnConnectionStateMachine sm = new(
+            _logger,
+            Substitute.For<ILocalAgent>(),
+            Substitute.For<ILocalAgentTlsCredentialsCache>(),
+            Substitute.For<ILocalAgentEventReceiver>(),
+            Substitute.For<IVpnEndpointCandidates>(),
+            Substitute.For<IConnectionProbe>(),
+            tunnelOrchestrator,
+            sideEffects);
+
+        Func<Task> act = async () => await sm.PrepareMaintenanceShutdownAsync("fastpatch", cts.Token);
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        // A subsequent serialized request acts as a barrier for the cancelled message.
+        sideEffects.PrepareForShutdown(Arg.Any<VpnState>(), DisconnectionIntent.Maintenance).Returns(false);
+        using CancellationTokenSource barrier = new(TimeSpan.FromSeconds(5));
+        Func<Task> next = async () => await sm.PrepareMaintenanceShutdownAsync("barrier", barrier.Token);
+        await next.Should().ThrowAsync<InvalidOperationException>();
+        await tunnelOrchestrator.DidNotReceive().DisconnectAsync();
+    }
+
+    [TestMethod]
     public async Task MaintenanceShutdown_WhenStandardKillSwitchDisarmed_DoesNotArmProtection()
     {
         ApplyMode(KillSwitchModeIpcEntity.Soft);

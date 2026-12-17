@@ -17,10 +17,12 @@
  * along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ProtonVPN.Service.StateMachine.Messages;
 
 internal sealed record MaintenanceShutdownMessage(
     string Reason,
+    CancellationToken CancellationToken,
     TaskCompletionSource<MaintenanceShutdownResult> CompletionSource) : IStateMachineMessage;

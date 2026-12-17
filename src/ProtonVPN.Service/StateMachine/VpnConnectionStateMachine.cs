@@ -201,23 +201,14 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         string reason,
         CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         if (_messagesCts.IsCancellationRequested)
-        {
-            VpnState currentState = await MapStateAsync(MachineState);
-            bool verified = _vpnStateSideEffects.VerifyPersistentProtectionActive();
-            return new MaintenanceShutdownResult(
-                WasConnectionActive: MachineState != State.Disconnected,
-                WasKillSwitchArmed: _vpnStateSideEffects.IsKillSwitchArmed,
-                KillSwitchMode: _vpnStateSideEffects.KillSwitchMode,
-                IsPersistentProtectionVerified: verified,
-                LastVpnProtocol: currentState.VpnProtocol,
-                LastEndpointIp: currentState.RemoteIp ?? string.Empty,
-                LastLabel: currentState.Label);
-        }
+            throw new InvalidOperationException("VPN state machine is already shutting down.");
 
+        using CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _messagesCts.Token);
         TaskCompletionSource<MaintenanceShutdownResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        PostMessage(new MaintenanceShutdownMessage(reason, tcs));
-        return await tcs.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        PostMessage(new MaintenanceShutdownMessage(reason, linked.Token, tcs));
+        return await tcs.Task.WaitAsync(linked.Token).ConfigureAwait(false);
     }
 
     public void ReportDisconnected(VpnError error)

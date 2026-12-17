@@ -16,6 +16,9 @@ internal sealed class NativeTransaction
     public string Version => Payload.Required(journal, "version");
     public bool ClientWasRunning => journal["client"]!.GetValue<bool>();
     public bool Committed => Payload.Required(journal, "phase") == "committed";
+    public bool IsNegotiating => Payload.Required(journal, "phase") == "negotiating";
+    public bool NeedsFileRollback => Payload.Required(journal, "phase") == "applying";
+    public bool RequiresPersistentProtection => journal["protectedMaintenance"]?.GetValue<bool>() == true;
     public string[] RunningServices => journal["services"]!.AsArray().Select(n => n!.GetValue<string>()).ToArray();
     private string Snapshot => Paths.Under(stateRoot, "backup-" + Payload.Required(journal, "id"));
 
@@ -37,12 +40,13 @@ internal sealed class NativeTransaction
         return new(root, stateRoot, JsonNode.Parse(File.ReadAllText(file))!.AsObject());
     }
 
-    public static NativeTransaction Begin(string root, string stateRoot, string version, string[] services, bool client)
+    public static NativeTransaction Begin(string root, string stateRoot, string version, string[] services, bool client, bool negotiating = false)
     {
         if (Open(root, stateRoot) != null) throw new IOException("A pending native transaction must be recovered first.");
         var value = new JsonObject
         {
-            ["id"] = Guid.NewGuid().ToString("N"), ["version"] = version, ["phase"] = "preparing",
+            ["id"] = Guid.NewGuid().ToString("N"), ["version"] = version, ["phase"] = negotiating ? "negotiating" : "preparing",
+            ["protectedMaintenance"] = false,
             ["client"] = client, ["services"] = new JsonArray(services.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray()),
             ["entries"] = new JsonArray(), ["directories"] = new JsonArray()
         };
@@ -52,12 +56,25 @@ internal sealed class NativeTransaction
         return tx;
     }
 
+    public void RecordMaintenance(string[] services, bool verified)
+    {
+        if (!IsNegotiating) throw new InvalidOperationException("Maintenance negotiation is not pending.");
+        journal["services"] = new JsonArray(services.Select(s => (JsonNode?)JsonValue.Create(s)).ToArray());
+        journal["protectedMaintenance"] = verified;
+        journal["phase"] = "preparing";
+        Save();
+    }
+
     private void Validate()
     {
         if (!Guid.TryParseExact(Payload.Required(journal, "id"), "N", out _) ||
             !System.Text.RegularExpressions.Regex.IsMatch(Version, @"^\d+\.\d+\.\d+(\.\d+)?$") ||
-            Payload.Required(journal, "phase") is not ("preparing" or "applying" or "committed"))
+            Payload.Required(journal, "phase") is not ("negotiating" or "preparing" or "applying" or "committed"))
             throw new InvalidDataException("Invalid native recovery journal.");
+        if (IsNegotiating && (journal["entries"]!.AsArray().Count != 0 || journal["directories"]!.AsArray().Count != 0))
+            throw new InvalidDataException("Negotiation journal must not contain file changes.");
+        if (journal["protectedMaintenance"] is not null)
+            _ = RequiresPersistentProtection;
         if (RunningServices.Any(s => s != VpnServices.Main && s != VpnServices.WireGuard))
             throw new InvalidDataException("Invalid service in journal.");
         var unique = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

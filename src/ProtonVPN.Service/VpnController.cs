@@ -159,9 +159,8 @@ public class VpnController : IVpnController
         Ensure.NotNull(request, nameof(request));
 
         _logger.Info<DisconnectLog>($"Maintenance shutdown requested (Reason: '{request.Reason}')");
-        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
-
         MaintenanceShutdownResult result = await _stateMachine.PrepareMaintenanceShutdownAsync(request.Reason, cancelToken);
+        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
 
         return new MaintenanceShutdownResponseIpcEntity
         {

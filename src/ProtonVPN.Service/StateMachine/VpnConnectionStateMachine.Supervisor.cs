@@ -189,6 +189,7 @@ internal sealed partial class VpnConnectionStateMachine
     {
         try
         {
+            message.CancellationToken.ThrowIfCancellationRequested();
             bool wasConnectionActive = MachineState != State.Disconnected;
             VpnState currentState = await MapStateAsync(MachineState).ConfigureAwait(false);
             bool wasKillSwitchArmed = _vpnStateSideEffects.IsKillSwitchArmed || wasConnectionActive;
@@ -196,6 +197,7 @@ internal sealed partial class VpnConnectionStateMachine
             _logger.Info<VpnStateMachineLog>(
                 $"Preparing maintenance shutdown (Reason: '{message.Reason}', Active: {wasConnectionActive}, KillSwitchMode: {_vpnStateSideEffects.KillSwitchMode}).");
 
+            message.CancellationToken.ThrowIfCancellationRequested();
             KillSwitchMode mode = _vpnStateSideEffects.KillSwitchMode;
             bool protectionRequired = mode == KillSwitchMode.Hard ||
                 (mode == KillSwitchMode.Soft && wasKillSwitchArmed);
@@ -203,6 +205,9 @@ internal sealed partial class VpnConnectionStateMachine
             if (protectionRequired && (!prepared || !_vpnStateSideEffects.VerifyPersistentProtectionActive()))
                 throw new InvalidOperationException("Cannot verify persistent kill-switch protection before maintenance; tunnel teardown refused.");
 
+            // The caller may have timed out while WFP preparation was running. Do not
+            // start a delayed teardown after the installer has already abandoned the request.
+            message.CancellationToken.ThrowIfCancellationRequested();
             CancelSession();
             _localAgent.CloseTlsChannel();
             _lastError = VpnError.None;
@@ -220,6 +225,10 @@ internal sealed partial class VpnConnectionStateMachine
                 LastVpnProtocol: currentState.VpnProtocol,
                 LastEndpointIp: currentState.RemoteIp ?? string.Empty,
                 LastLabel: currentState.Label));
+        }
+        catch (OperationCanceledException) when (message.CancellationToken.IsCancellationRequested)
+        {
+            message.CompletionSource.TrySetCanceled(message.CancellationToken);
         }
         catch (Exception ex)
         {

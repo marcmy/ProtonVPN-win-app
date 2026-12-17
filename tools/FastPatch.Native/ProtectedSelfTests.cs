@@ -46,6 +46,22 @@ internal static class ProtectedSelfTests
                 new("v5.1.10/new/New.dll", newFile, Hashing.Bytes(added), () => new MemoryStream(added), false)
             ], 0);
 
+            // A worker can disappear before the maintenance acknowledgement is recorded.
+            // The journal must already retain restart intent without claiming any file mutation.
+            var negotiating = NativeTransaction.Begin(root, state, "5.1.10",
+                [VpnServices.Main, VpnServices.WireGuard], true, negotiating: true);
+            var negotiationRecovery = NativeTransaction.Open(root, state) ?? throw new IOException("Missing pre-maintenance journal.");
+            Check(negotiationRecovery.IsNegotiating && negotiationRecovery.ClientWasRunning &&
+                !negotiationRecovery.NeedsFileRollback && !negotiationRecovery.RequiresPersistentProtection,
+                "Maintenance restart intent was not durable before shutdown.");
+            negotiationRecovery.RecordMaintenance([VpnServices.Main], true);
+            negotiationRecovery = NativeTransaction.Open(root, state) ?? throw new IOException("Missing maintenance journal.");
+            Check(!negotiationRecovery.IsNegotiating && !negotiationRecovery.NeedsFileRollback &&
+                negotiationRecovery.RequiresPersistentProtection && negotiationRecovery.RunningServices.SequenceEqual([VpnServices.Main]),
+                "Maintenance acknowledgement or protection requirement was not durable.");
+            negotiationRecovery.Finish();
+            Check(File.ReadAllText(existing) == "old" && !File.Exists(newFile), "Negotiation recovery modified destination files.");
+
             // Handle-based Check succeeds on exclusively locked files while Prepare rejects with lock diagnostics.
             using (File.Open(existing, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
