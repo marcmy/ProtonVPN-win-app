@@ -495,6 +495,26 @@ public class ConnectionManagerTest
         _maintenanceReconnectStorage!.Received(1).Save(Arg.Is<MaintenanceReconnectState>(s => s.ConnectionIntent != null));
     }
 
+    [TestMethod]
+    public async Task PrepareMaintenanceShutdownAsync_WhenReconnectSaveFails_DoesNotDisconnectService()
+    {
+        SetupStatusMapping();
+        _settings!.VpnPlan.Returns(new VpnPlan(string.Empty, string.Empty, PAID_PLAN_TIER, false));
+        _entityMapper!.Map<IConnectionIntent, SerializableConnectionIntent>(Arg.Any<IConnectionIntent>())
+            .Returns(new SerializableConnectionIntent());
+        _maintenanceReconnectStorage!.When(s => s.Save(Arg.Any<MaintenanceReconnectState>()))
+            .Do(_ => throw new IOException("Simulated disk failure"));
+
+        ConnectionManager manager = GetConnectionManager();
+        await manager.ConnectAsync(VpnTriggerDimension.Auto, GetConnectionIntent(new TorFeatureIntent()));
+        await manager.HandleAsync(GetVpnStateIpcEntity(VpnStatusIpcEntity.Connected));
+
+        Assert.IsNull(await manager.PrepareMaintenanceShutdownAsync("fastpatch"));
+        Assert.IsFalse(manager.IsMaintenanceShutdownInProgress);
+        await _vpnServiceCaller!.DidNotReceive().PrepareMaintenanceShutdownAsync(
+            Arg.Any<MaintenanceShutdownRequestIpcEntity>(), Arg.Any<CancellationToken>());
+    }
+
     private ConnectionRequestIpcEntity GetConnectionRequestIpcEntity()
     {
         return new ConnectionRequestIpcEntity()

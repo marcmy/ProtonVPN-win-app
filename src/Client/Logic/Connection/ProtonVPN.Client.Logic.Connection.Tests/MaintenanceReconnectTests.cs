@@ -121,6 +121,22 @@ public class MaintenanceReconnectTests
     }
 
     [TestMethod]
+    public void MaintenanceReconnectStorage_UnavailableStorageFailsExplicitly()
+    {
+        IStaticConfiguration config = Substitute.For<IStaticConfiguration>();
+        ISettings settings = Substitute.For<ISettings>();
+        config.StorageFolder.Returns(_tempDir);
+        MaintenanceReconnectStorage storage = new(Substitute.For<ILogger>(), config, settings);
+        Assert.ThrowsExactly<InvalidOperationException>(() => storage.Save(new MaintenanceReconnectState()));
+
+        settings.UserId.Returns("user-alpha");
+        string blockingFile = Path.Combine(_tempDir, "not-a-directory");
+        File.WriteAllText(blockingFile, "fixture");
+        config.StorageFolder.Returns(blockingFile);
+        Assert.Throws<IOException>(() => storage.Save(new MaintenanceReconnectState()));
+    }
+
+    [TestMethod]
     public async Task ConnectionRequestCreator_WithReconnectPreference_PrioritizesSameServerAndProtocolWithFallback()
     {
         ISettings settings = Substitute.For<ISettings>();

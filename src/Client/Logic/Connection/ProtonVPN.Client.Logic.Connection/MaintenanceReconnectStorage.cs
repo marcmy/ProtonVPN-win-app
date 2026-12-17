@@ -76,9 +76,10 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
             string? path = GetFilePath();
             if (string.IsNullOrEmpty(path))
             {
-                return;
+                throw new InvalidOperationException("Cannot persist maintenance reconnect state without a user-scoped storage path.");
             }
 
+            string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
             try
             {
                 string? directory = Path.GetDirectoryName(path);
@@ -92,7 +93,6 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
                     state.CreatedAtUtc = _utcNowProvider();
                 }
 
-                string tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
                 byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(state, _jsonOptions);
                 using (FileStream stream = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
                 {
@@ -105,6 +105,11 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
             catch (Exception ex)
             {
                 _logger.Error<ConnectLog>("Failed to save maintenance reconnect state.", ex);
+                throw;
+            }
+            finally
+            {
+                DeleteFileQuietly(tempPath);
             }
         }
     }

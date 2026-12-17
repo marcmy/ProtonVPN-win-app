@@ -349,13 +349,18 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
         try
         {
-            if (wasActive && CurrentConnectionIntent is not null)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (wasActive)
             {
+                // Status can arrive before the cached intent has been reconstructed on startup.
+                // Never silently discard a live connection's restart intent.
+                IConnectionIntent intent = CurrentConnectionIntent ?? CurrentConnectionDetails?.OriginalConnectionIntent ??
+                    (_settings.VpnPlan.IsPaid ? ConnectionIntent.Default : ConnectionIntent.FreeDefault);
                 ConnectionDetails? details = CurrentConnectionDetails;
                 MaintenanceReconnectState state = new()
                 {
-                    ProfileId = CurrentConnectionIntent is IConnectionProfile profile ? profile.Id : null,
-                    ConnectionIntent = _entityMapper.Map<IConnectionIntent, SerializableConnectionIntent>(CurrentConnectionIntent),
+                    ProfileId = intent is IConnectionProfile profile ? profile.Id : null,
+                    ConnectionIntent = _entityMapper.Map<IConnectionIntent, SerializableConnectionIntent>(intent),
                     Preference = details is null
                         ? null
                         : new ConnectionReconnectPreference
@@ -369,13 +374,18 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
                     CreatedAtUtc = DateTime.UtcNow,
                     WasKillSwitchArmed = _isNetworkBlocked || _settings.IsKillSwitchEnabled,
                 };
-                _maintenanceReconnectStorage?.Save(state);
+                if (_maintenanceReconnectStorage is null || state.ConnectionIntent is null)
+                    throw new InvalidOperationException("Maintenance reconnect state could not be prepared.");
+
+                // A save failure must abort before calling the service to disconnect.
+                _maintenanceReconnectStorage.Save(state);
             }
             else
             {
                 _maintenanceReconnectStorage?.Clear();
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             Result<MaintenanceShutdownResponseIpcEntity> response = await _vpnServiceCaller.PrepareMaintenanceShutdownAsync(
                 new MaintenanceShutdownRequestIpcEntity { Reason = reason },
                 cancellationToken);

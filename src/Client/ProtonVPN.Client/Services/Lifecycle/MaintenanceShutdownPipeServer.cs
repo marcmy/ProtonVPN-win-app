@@ -134,9 +134,14 @@ public sealed class MaintenanceShutdownPipeServer : IHandler,
                     return;
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 return;
+            }
+            catch (OperationCanceledException)
+            {
+                // A single client's request deadline is not the listener's shutdown token.
+                _logger.Warn<AppLog>("Maintenance pipe request timed out; accepting new requests.");
             }
             catch (Exception ex)
             {
