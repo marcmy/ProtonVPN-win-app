@@ -27,6 +27,7 @@ namespace ProtonVPN.Service;
 public interface IMaintenanceShutdownCoordinator
 {
     bool IsMaintenanceShutdownRequested { get; }
+    MaintenanceShutdownResult? GetPreparedResult();
     IDisposable? TryBeginOperation();
     Task<MaintenanceShutdownResult> PrepareAsync(
         Func<CancellationToken, Task<MaintenanceShutdownResult>> prepare, CancellationToken cancellationToken);
@@ -39,9 +40,16 @@ internal sealed class MaintenanceShutdownCoordinator : IMaintenanceShutdownCoord
     private int _activeOperations;
     private CancellationTokenSource? _preparation;
     private bool _cancelRequested;
+    private MaintenanceShutdownResult? _preparedResult;
     private volatile bool _isMaintenanceShutdownRequested;
 
     public bool IsMaintenanceShutdownRequested => _isMaintenanceShutdownRequested;
+
+    public MaintenanceShutdownResult? GetPreparedResult()
+    {
+        lock (_sync)
+            return _isMaintenanceShutdownRequested ? _preparedResult : null;
+    }
 
     public IDisposable? TryBeginOperation()
     {
@@ -78,6 +86,7 @@ internal sealed class MaintenanceShutdownCoordinator : IMaintenanceShutdownCoord
                 if (_cancelRequested)
                     throw new OperationCanceledException("Maintenance reservation was cancelled.", preparation.Token);
                 preparation.Token.ThrowIfCancellationRequested();
+                _preparedResult = result;
                 _isMaintenanceShutdownRequested = true;
             }
             return result;
@@ -98,6 +107,7 @@ internal sealed class MaintenanceShutdownCoordinator : IMaintenanceShutdownCoord
         lock (_sync)
         {
             _isMaintenanceShutdownRequested = false;
+            _preparedResult = null;
             _cancelRequested = true;
             preparation = _preparation;
         }

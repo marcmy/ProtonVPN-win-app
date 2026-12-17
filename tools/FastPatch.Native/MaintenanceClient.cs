@@ -32,6 +32,7 @@ internal interface IMaintenanceTransport
     MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason);
     bool WaitForClientExit(string versionRoot, TimeSpan timeout);
     ServiceControlOutcome SendServiceMaintenanceControl();
+    MaintenanceHandshakeResult ConfirmServiceMaintenance();
     void WaitAfterServiceControl(TimeSpan delay);
 }
 
@@ -49,6 +50,8 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
     public ServiceControlOutcome SendServiceMaintenanceControl() =>
         services.SendMaintenanceShutdownControl();
 
+    public MaintenanceHandshakeResult ConfirmServiceMaintenance() => services.ConfirmMaintenanceReservation();
+
     public void WaitAfterServiceControl(TimeSpan delay) =>
         Thread.Sleep(delay);
 
@@ -58,7 +61,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
             Path.Combine(versionRoot, "ProtonVPN.Client.exe"), sessionId, "prepare-maintenance-shutdown", reason);
     }
 
-    internal static MaintenanceHandshakeResult RequestPipe(string pipeName, string expectedImage, int sessionId, string command, string reason)
+    internal static MaintenanceHandshakeResult RequestPipe(string pipeName, string expectedImage, int sessionId, string command, string reason, uint? expectedServerPid = null)
     {
         bool connected = false;
         try
@@ -77,6 +80,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
             // Bind the pipe endpoint to the authentic ProtonVPN.Client.exe binary in the target
             // installation directory so a same-user process cannot squat the pipe and spoof responses.
             if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint serverPid) ||
+                (expectedServerPid.HasValue && serverPid != expectedServerPid.Value) ||
                 !VpnProcesses.TryVerifyProcessIdentity(serverPid, expectedImage, sessionId))
             {
                 Console.Error.WriteLine($"Warning: Ignoring maintenance pipe '{pipeName}' owned by an unexpected process (PID {serverPid}).");
@@ -241,7 +245,17 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
                 if (!transport.WaitForClientExit(versionRoot, TimeSpan.FromSeconds(10)))
                     return new(true, "Client did not exit after maintenance acknowledgement.", true, false, false,
                         matched.WasConnectionActive, false, "Maintenance client exit was not confirmed.");
+                // The desktop client is unelevated; its claims cannot authorize an
+                // elevated live update without confirmation from the registered service.
+                MaintenanceHandshakeResult confirmed = transport.ConfirmServiceMaintenance();
+                if (!MatchesServiceReservation(matched, confirmed))
+                    return new(true, "Client maintenance acknowledgement does not match an authenticated service reservation.",
+                        true, false, false, matched.WasConnectionActive, false, "Service reservation could not be confirmed.");
+                matched = confirmed;
                 WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
+                if (!wfp.QuerySucceeded)
+                    return new(true, "Unable to query live firewall protection.", true, false, false,
+                        matched.WasConnectionActive, false, "WFP query failed.");
                 bool protectionRequired = IsProtectionRequired(matched);
 
                 if (protectionRequired && (!matched.IsPersistentProtectionVerified || !wfp.IsVerified))
@@ -373,6 +387,14 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             throw new IOException("Persistent kill-switch protection was lost during service shutdown. Refusing to modify patch files. " +
                 (result.FailureReason ?? "WFP verification failed."));
     }
+
+    internal static bool MatchesServiceReservation(MaintenanceHandshakeResult client, MaintenanceHandshakeResult service) =>
+        client.PipeAvailable && client.Accepted && service.PipeAvailable && service.Accepted &&
+        WindowsMaintenanceTransport.IsKnownMode(service.KillSwitchMode) &&
+        string.Equals(client.KillSwitchMode, service.KillSwitchMode, StringComparison.OrdinalIgnoreCase) &&
+        client.WasConnectionActive == service.WasConnectionActive &&
+        client.WasKillSwitchArmed == service.WasKillSwitchArmed &&
+        client.IsPersistentProtectionVerified == service.IsPersistentProtectionVerified;
 
     private static bool IsProtectionRequired(MaintenanceHandshakeResult handshake)
     {

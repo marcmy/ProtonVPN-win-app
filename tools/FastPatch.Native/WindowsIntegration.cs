@@ -129,9 +129,29 @@ internal sealed class VpnServices : IDisposable
             throw new IOException("Unable to cancel the VPN service maintenance reservation. " + result.Error);
     }
 
-    private MaintenanceHandshakeResult RequestServiceMaintenance(string command) =>
-        WindowsMaintenanceTransport.RequestPipe("ProtonVPN-Maintenance-Service-v2",
-            Path.Combine(versionRoot, "ProtonVPNService.exe"), 0, command, "fastpatch");
+    public MaintenanceHandshakeResult ConfirmMaintenanceReservation() =>
+        RequestServiceMaintenance("confirm-maintenance");
+
+    private MaintenanceHandshakeResult RequestServiceMaintenance(string command)
+    {
+        Service main = services.Single(s => s.Name == Main);
+        uint expectedPid = GetRunningServicePid(main);
+        MaintenanceHandshakeResult result = WindowsMaintenanceTransport.RequestPipe("ProtonVPN-Maintenance-Service-v2",
+            Path.Combine(versionRoot, "ProtonVPNService.exe"), 0, command, "fastpatch", expectedPid);
+        if (GetRunningServicePid(main) != expectedPid)
+            throw new IOException("VPN service restarted during maintenance negotiation.");
+        return result;
+    }
+
+    private static uint GetRunningServicePid(Service service)
+    {
+        if (!QueryServiceStatusEx(service.Handle, 0, out ServiceStatusProcess status,
+            (uint)Marshal.SizeOf<ServiceStatusProcess>(), out _))
+            throw Error("Query service process identity");
+        if (status.Status.CurrentState != 4 || status.ProcessId == 0)
+            throw new IOException("VPN service is not running during maintenance negotiation.");
+        return status.ProcessId;
+    }
 
     public void Stop()
     {
@@ -207,6 +227,15 @@ internal sealed class VpnServices : IDisposable
     {
         public uint ServiceType, CurrentState, ControlsAccepted, Win32ExitCode, ServiceSpecificExitCode, CheckPoint, WaitHint;
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceStatusProcess
+    {
+        public ServiceStatus Status;
+        public uint ProcessId, ServiceFlags;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatusEx(ScHandle handle, int infoLevel, out ServiceStatusProcess status, uint size, out uint needed);
     private sealed class ScHandle : SafeHandleZeroOrMinusOneIsInvalid
     {
         public ScHandle() : base(true) { }

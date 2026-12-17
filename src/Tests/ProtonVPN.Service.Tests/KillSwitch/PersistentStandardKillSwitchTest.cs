@@ -140,10 +140,12 @@ public class PersistentStandardKillSwitchTest
         pending.SetResult(result);
         await preparation;
         coordinator.IsMaintenanceShutdownRequested.Should().BeTrue();
+        coordinator.GetPreparedResult().Should().Be(result);
         coordinator.TryBeginOperation().Should().BeNull();
 
         coordinator.CancelMaintenance();
         coordinator.IsMaintenanceShutdownRequested.Should().BeFalse();
+        coordinator.GetPreparedResult().Should().BeNull();
         using IDisposable? recovered = coordinator.TryBeginOperation();
         recovered.Should().NotBeNull();
     }

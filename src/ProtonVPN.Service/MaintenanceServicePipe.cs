@@ -53,7 +53,7 @@ internal sealed class MaintenanceServicePipe
                     using CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(stopping);
                     deadline.CancelAfter(TimeSpan.FromSeconds(20));
                     using StreamReader reader = new(pipe, Encoding.UTF8, false, 1024, leaveOpen: true);
-                    using StreamWriter writer = new(pipe, new UTF8Encoding(false), 1024, leaveOpen: true);
+                    // Use direct cancellable writes rather than a buffered writer with synchronous disposal.
                     JsonObject response;
                     try
                     {
@@ -77,10 +77,12 @@ internal sealed class MaintenanceServicePipe
                                 ["wasKillSwitchArmed"] = false, ["killSwitchMode"] = "Off",
                                 ["isPersistentProtectionVerified"] = false };
                         }
-                        else if (command == "prepare-maintenance-shutdown")
+                        else if (command is "prepare-maintenance-shutdown" or "confirm-maintenance")
                         {
-                            MaintenanceShutdownResult result = await coordinator.PrepareAsync(
-                                token => stateMachine.PrepareMaintenanceShutdownAsync("service-pipe", token), deadline.Token).ConfigureAwait(false);
+                            MaintenanceShutdownResult result = command == "confirm-maintenance"
+                                ? coordinator.GetPreparedResult() ?? throw new InvalidOperationException("No completed maintenance reservation.")
+                                : await coordinator.PrepareAsync(
+                                    token => stateMachine.PrepareMaintenanceShutdownAsync("service-pipe", token), deadline.Token).ConfigureAwait(false);
                             response = new JsonObject { ["accepted"] = true,
                                 ["wasConnectionActive"] = result.WasConnectionActive,
                                 ["wasKillSwitchArmed"] = result.WasKillSwitchArmed,
@@ -94,8 +96,14 @@ internal sealed class MaintenanceServicePipe
                         response = new JsonObject { ["accepted"] = false, ["error"] = ex.Message };
                     }
 
-                    await writer.WriteLineAsync(response.ToJsonString().AsMemory(), deadline.Token).ConfigureAwait(false);
-                    await writer.FlushAsync(deadline.Token).ConfigureAwait(false);
+                    byte[] bytes = Encoding.UTF8.GetBytes(response.ToJsonString() + "\n");
+                    await pipe.WriteAsync(bytes.AsMemory(), deadline.Token).ConfigureAwait(false);
+                    await pipe.FlushAsync(deadline.Token).ConfigureAwait(false);
+                    // Give the peer a bounded opportunity to read before disconnecting.
+                    using CancellationTokenSource drain = CancellationTokenSource.CreateLinkedTokenSource(stopping);
+                    drain.CancelAfter(TimeSpan.FromSeconds(2));
+                    try { _ = await reader.ReadAsync(new char[1].AsMemory(), drain.Token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (!stopping.IsCancellationRequested) { }
                 }
                 catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
                 catch (Exception ex)

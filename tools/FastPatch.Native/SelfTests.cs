@@ -260,6 +260,17 @@ internal static class SelfTests
         Check(!disarmedPrep.ShouldAbort && !disarmedPrep.IsPersistentProtectionVerified && !disarmedPrep.TunnelWasTornDownForMaintenance,
             "Disarmed Standard KS maintenance preparation should proceed without falsely claiming protection.");
 
+        // A desktop acknowledgement cannot substitute for the actual service reservation.
+        var claimedOff = new MaintenanceHandshakeResult(true, true, false, false, "Off", false, null);
+        foreach (var confirmation in new[] { new MaintenanceHandshakeResult(true, false, false, false, "", false, "No reservation"),
+            new MaintenanceHandshakeResult(true, true, true, true, "Soft", true, null) })
+        {
+            var mismatched = new MaintenanceCoordinator(new FakeMaintenanceTransport([1], claimedOff,
+                ServiceControlOutcome.Succeeded, confirmation), new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+            Check(mismatched.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
+                "Missing or contradictory service reservation must abort.");
+        }
+
         // Coordinator: unavailable client pipe falls through to the authenticated service endpoint.
         var spoofFallbackCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
@@ -340,12 +351,13 @@ internal static class SelfTests
     private sealed class FakeMaintenanceTransport(
         int[] sessions,
         MaintenanceHandshakeResult handshake,
-        ServiceControlOutcome controlOutcome) : IMaintenanceTransport
+        ServiceControlOutcome controlOutcome, MaintenanceHandshakeResult? serviceConfirmation = null) : IMaintenanceTransport
     {
         public int[] GetRunningClientSessionIds(string versionRoot) => sessions;
         public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason) => handshake;
         public bool WaitForClientExit(string versionRoot, TimeSpan timeout) => true;
         public ServiceControlOutcome SendServiceMaintenanceControl() => controlOutcome;
+        public MaintenanceHandshakeResult ConfirmServiceMaintenance() => serviceConfirmation ?? handshake;
         public void WaitAfterServiceControl(TimeSpan delay) { }
     }
 
