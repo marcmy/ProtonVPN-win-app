@@ -57,29 +57,18 @@ internal static class Program
             if (args.Length == 0 && !Console.IsInputRedirected &&
                 Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("FastPatch.payload.zip"))
             {
-                string prompt;
-                using (Stream embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("FastPatch.payload.zip")!)
-                using (var preview = new Payload(embedded))
-                {
-                    prompt = $"Proton VPN FastPatch for v{preview.Version} ({preview.BuildMode}, {preview.Files.Count} files). Install now? [y/N]";
-                }
-                Console.WriteLine(prompt);
-                if (string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
-                {
-                    int result;
-                    try { result = NativeInstaller.Run(worker: false, interactive: true); }
-                    catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
-                    Console.WriteLine("Press Enter to close.");
-                    _ = Console.ReadLine();
-                    return result;
-                }
-                return 0;
+                int result;
+                try { result = NativeInstaller.Run(worker: false, interactive: true); }
+                catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
+                Console.WriteLine("Press Enter to close.");
+                _ = Console.ReadLine();
+                return result;
             }
             if (args.Length == 0 || args is ["--help"])
             {
                 Console.WriteLine("Proton VPN FastPatch (Native AOT)");
                 Console.WriteLine("Commands: --validate [archive.zip], --plan <install-root> [archive.zip], --apply-fixture <fixture-root> [archive.zip], --self-test");
-                Console.WriteLine("Live installation: --install (embedded payload only; protected default install root required).");
+                Console.WriteLine("Live installation: launch the embedded installer directly or use --install (protected default install root required).");
                 Console.WriteLine("Read-only permission check: --check-install; elevated recovery tests: --self-test-protected.");
                 return 0;
             }

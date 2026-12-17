@@ -19,7 +19,7 @@ The builder validates that the payload contains no reparse points, embeds the co
     ProtonVPN-Custom-Patch-5.1.10.exe --self-test
     ProtonVPN-Custom-Patch-5.1.10.exe --self-test-protected
 
-Double-clicking the embedded installer displays the target version, build mode, and file count, then asks for confirmation. Live installation uses only the embedded payload, the default Program Files installation, and administrator elevation. External archives are supported only for validation, planning, and non-elevated fixture testing. SHA-256 checks verify consistency with the manifest; verify GitHub build-provenance attestations (`gh attestation verify`) to authenticate downloaded release binaries.
+Double-clicking the embedded installer starts validation and installation directly, requesting administrator elevation through Windows UAC when needed. There is no separate console confirmation; the final Press Enter to close prompt remains so the result can be read. Live installation uses only the embedded payload, the default Program Files installation, and administrator elevation. External archives are supported only for validation, planning, and non-elevated fixture testing. SHA-256 checks verify consistency with the manifest; verify GitHub build-provenance attestations (`gh attestation verify`) to authenticate downloaded release binaries.
 
 ### Elevation security, path checks, and ACL preservation
 
