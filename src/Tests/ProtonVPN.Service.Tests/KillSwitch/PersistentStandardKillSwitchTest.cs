@@ -442,6 +442,32 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
+    public async Task MaintenanceShutdown_WhenRequiredProtectionCannotBeVerified_DoesNotStopTunnel()
+    {
+        IVpnStateSideEffects sideEffects = Substitute.For<IVpnStateSideEffects>();
+        sideEffects.KillSwitchMode.Returns(KillSwitchMode.Soft);
+        sideEffects.IsKillSwitchArmed.Returns(true);
+        sideEffects.PrepareForShutdown(Arg.Any<VpnState>(), DisconnectionIntent.Maintenance).Returns(true);
+        sideEffects.VerifyPersistentProtectionActive().Returns(false);
+
+        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
+        VpnConnectionStateMachine sm = new(
+            _logger,
+            Substitute.For<ILocalAgent>(),
+            Substitute.For<ILocalAgentTlsCredentialsCache>(),
+            Substitute.For<ILocalAgentEventReceiver>(),
+            Substitute.For<IVpnEndpointCandidates>(),
+            Substitute.For<IConnectionProbe>(),
+            tunnelOrchestrator,
+            sideEffects);
+
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(5));
+        Func<Task> act = async () => await sm.PrepareMaintenanceShutdownAsync("fastpatch", cts.Token);
+        await act.Should().ThrowAsync<InvalidOperationException>();
+        await tunnelOrchestrator.DidNotReceive().DisconnectAsync();
+    }
+
+    [TestMethod]
     public async Task MaintenanceShutdown_WhenStandardKillSwitchDisarmed_DoesNotArmProtection()
     {
         ApplyMode(KillSwitchModeIpcEntity.Soft);

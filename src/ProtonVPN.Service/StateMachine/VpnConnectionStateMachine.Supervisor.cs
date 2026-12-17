@@ -24,6 +24,7 @@ using System.Threading.Tasks;
 using ProtonVPN.Common.Core.Extensions;
 using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Common.Legacy.Vpn;
+using ProtonVPN.Common.Legacy.KillSwitch;
 using ProtonVPN.Logging.Contracts.Events.VpnStateMachineLogs;
 using ProtonVPN.Service.StateMachine.Messages;
 using ProtonVPN.Vpn.LocalAgent;
@@ -195,7 +196,12 @@ internal sealed partial class VpnConnectionStateMachine
             _logger.Info<VpnStateMachineLog>(
                 $"Preparing maintenance shutdown (Reason: '{message.Reason}', Active: {wasConnectionActive}, KillSwitchMode: {_vpnStateSideEffects.KillSwitchMode}).");
 
-            _vpnStateSideEffects.PrepareForShutdown(currentState, DisconnectionIntent.Maintenance);
+            KillSwitchMode mode = _vpnStateSideEffects.KillSwitchMode;
+            bool protectionRequired = mode == KillSwitchMode.Hard ||
+                (mode == KillSwitchMode.Soft && wasKillSwitchArmed);
+            bool prepared = _vpnStateSideEffects.PrepareForShutdown(currentState, DisconnectionIntent.Maintenance);
+            if (protectionRequired && (!prepared || !_vpnStateSideEffects.VerifyPersistentProtectionActive()))
+                throw new InvalidOperationException("Cannot verify persistent kill-switch protection before maintenance; tunnel teardown refused.");
 
             CancelSession();
             _localAgent.CloseTlsChannel();

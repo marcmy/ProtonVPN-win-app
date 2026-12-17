@@ -121,14 +121,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
                     Error: "Client returned invalid JSON on maintenance pipe.");
             }
 
-            return new MaintenanceHandshakeResult(
-                PipeAvailable: true,
-                Accepted: response["accepted"]?.GetValue<bool>() == true,
-                WasConnectionActive: response["wasConnectionActive"]?.GetValue<bool>() == true,
-                WasKillSwitchArmed: response["wasKillSwitchArmed"]?.GetValue<bool>() == true,
-                KillSwitchMode: response["killSwitchMode"]?.GetValue<string>() ?? string.Empty,
-                IsPersistentProtectionVerified: response["isPersistentProtectionVerified"]?.GetValue<bool>() == true,
-                Error: response["error"]?.GetValue<string>());
+            return ParseResponse(response);
         }
         catch (TimeoutException)
         {
@@ -165,6 +158,26 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
         }
     }
 
+    internal static MaintenanceHandshakeResult ParseResponse(JsonObject response)
+    {
+        bool RequiredBool(string name) =>
+            response[name] is JsonValue value && value.TryGetValue<bool>(out bool result)
+                ? result : throw new InvalidDataException($"Maintenance response missing boolean '{name}'.");
+        bool accepted = RequiredBool("accepted");
+        if (!accepted)
+            return new(true, false, false, false, string.Empty, false, response["error"]?.GetValue<string>());
+        string mode = response["killSwitchMode"]?.GetValue<string>() ?? string.Empty;
+        if (!IsKnownMode(mode))
+            throw new InvalidDataException("Unknown maintenance kill-switch mode.");
+        return new(true, true, RequiredBool("wasConnectionActive"), RequiredBool("wasKillSwitchArmed"),
+            mode, RequiredBool("isPersistentProtectionVerified"), response["error"]?.GetValue<string>());
+    }
+
+    internal static bool IsKnownMode(string mode) =>
+        mode.Equals("Off", StringComparison.OrdinalIgnoreCase) ||
+        mode.Equals("Soft", StringComparison.OrdinalIgnoreCase) ||
+        mode.Equals("Hard", StringComparison.OrdinalIgnoreCase);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint serverProcessId);
@@ -192,7 +205,7 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
 
             if (matched is not null)
             {
-                if (!matched.Accepted)
+                if (!matched.Accepted || !WindowsMaintenanceTransport.IsKnownMode(matched.KillSwitchMode))
                 {
                     return new MaintenancePreparationResult(
                         ShouldAbort: true,
@@ -205,7 +218,9 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
                         StatusSummary: "Maintenance shutdown rejected by client.");
                 }
 
-                _ = transport.WaitForClientExit(versionRoot, TimeSpan.FromSeconds(10));
+                if (!transport.WaitForClientExit(versionRoot, TimeSpan.FromSeconds(10)))
+                    return new(true, "Client did not exit after maintenance acknowledgement.", true, false, false,
+                        matched.WasConnectionActive, false, "Maintenance client exit was not confirmed.");
                 WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
                 bool protectionRequired = IsProtectionRequired(matched);
 
@@ -248,9 +263,14 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             {
                 transport.WaitAfterServiceControl(TimeSpan.FromMilliseconds(500));
                 WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
-                string summary = wfp.IsVerified
-                    ? "Service maintenance shutdown command succeeded. Verified live persistent WFP block filters (IPv4 + IPv6)."
-                    : "Service maintenance shutdown command succeeded. No persistent Kill Switch block filters are active (Kill Switch disarmed or Off).";
+                // SCM confirms command delivery, not completion or the user's kill-switch mode.
+                // Absence of verified filters is not evidence that protection is unnecessary.
+                if (!wfp.QuerySucceeded || !wfp.IsVerified)
+                    return new(true, "Cannot establish protection through service-only maintenance. Open Proton VPN and retry with its maintenance-capable client. " +
+                        (wfp.FailureReason ?? "Persistent filters not verified."),
+                        false, true, false, false, false, "Service-only maintenance protection could not be verified.");
+
+                string summary = "Service maintenance command delivered; live persistent WFP block filters verified (IPv4 + IPv6).";
 
                 return new MaintenancePreparationResult(
                     ShouldAbort: false,
@@ -297,6 +317,11 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
         }
 
         WfpVerificationResult fallbackWfp = wfpVerifier.VerifyProtonPersistentBlock();
+        // A service disappearing during negotiation is not an intentional disconnect.
+        if ((mainServiceRunning || sessions.Length > 0 || runningServices.Count > 0) &&
+            (!fallbackWfp.QuerySucceeded || !fallbackWfp.IsVerified))
+            return new(true, "VPN state changed or could not be established during maintenance. Open Proton VPN and retry.",
+                false, false, false, false, false, "Unverified VPN maintenance state.");
         return new MaintenancePreparationResult(
             ShouldAbort: false,
             AbortReason: null,

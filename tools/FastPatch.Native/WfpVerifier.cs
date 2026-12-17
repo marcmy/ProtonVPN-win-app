@@ -34,6 +34,7 @@ internal sealed class WfpVerifier : IWfpVerifier
     internal static readonly Guid LayerAleAuthRecvAcceptV6 = new("a3b42c97-9f04-4672-b87e-cee9c483257f");
 
     internal const uint FwpmFilterFlagPersistent = 0x00000001;
+    internal const uint FwpmFilterFlagDisabled = 0x00000020;
     internal const uint FwpActionBlock = 0x00001001; // FWP_ACTION_FLAG_TERMINATING (0x1000) | 0x0001
 
     private const uint RpcCAuthnWinnt = 10;
@@ -162,6 +163,7 @@ internal sealed class WfpVerifier : IWfpVerifier
 
             bool isPersistentFullBlock =
                 (filter.Flags & FwpmFilterFlagPersistent) != 0 &&
+                (filter.Flags & FwpmFilterFlagDisabled) == 0 &&
                 filter.ActionType == FwpActionBlock &&
                 filter.NumFilterConditions == 0;
 

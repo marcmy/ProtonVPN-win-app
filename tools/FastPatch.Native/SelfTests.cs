@@ -179,6 +179,15 @@ internal static class SelfTests
         ];
         Check(!WfpVerifier.EvaluateFilters(nonPersistent).IsVerified, "Non-persistent IPv4 block must not verify.");
 
+        Check(!WfpVerifier.EvaluateFilters([fullBlock[0] with { Flags =
+            WfpVerifier.FwpmFilterFlagPersistent | WfpVerifier.FwpmFilterFlagDisabled }, fullBlock[1], fullBlock[2]]).IsVerified,
+            "Disabled persistent filters must not count as protection.");
+
+        Reject(() => WindowsMaintenanceTransport.ParseResponse(new JsonObject { ["accepted"] = true, ["killSwitchMode"] = "Off" }),
+            "Missing explicit maintenance state");
+        Reject(() => WindowsMaintenanceTransport.ParseResponse(new JsonObject { ["accepted"] = true, ["killSwitchMode"] = "unknown" }),
+            "Unknown kill-switch mode");
+
         // Conditional (e.g., port 53 DnsLeakOnly) filter must NOT count as full persistent block
         WfpFilterSummary[] conditionalOnly =
         [
@@ -247,6 +256,23 @@ internal static class SelfTests
         MaintenancePreparationResult spoofFallbackPrep = spoofFallbackCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
         Check(!spoofFallbackPrep.ShouldAbort && !spoofFallbackPrep.UsedClientPipe && spoofFallbackPrep.UsedServiceControl && spoofFallbackPrep.IsPersistentProtectionVerified,
             "Rejected/spoofed pipe must fall through to SCM control 128.");
+
+        // A successful SCM control only proves delivery, not successful protection or an Off/disarmed preference.
+        foreach (var probe in new[] { WfpVerifier.EvaluateFilters([]),
+            WfpVerifier.EvaluateFilters([]) with { QuerySucceeded = false } })
+        {
+            var missingProtection = new MaintenanceCoordinator(
+                new FakeMaintenanceTransport([], new(false, false, false, false, "", false, null),
+                    ServiceControlOutcome.Succeeded), new FakeWfpVerifier(probe));
+            Check(missingProtection.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
+                "SCM delivery without verified protection must abort.");
+        }
+
+        var disappearedService = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport([], new(false, false, false, false, "", false, null),
+                ServiceControlOutcome.ServiceNotRunning), new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
+        Check(disappearedService.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
+            "Service disappearing during maintenance must not be treated as disarmed.");
 
         // Coordinator: unexpected SCM control failure must abort fail-closed
         var failedControlCoordinator = new MaintenanceCoordinator(
