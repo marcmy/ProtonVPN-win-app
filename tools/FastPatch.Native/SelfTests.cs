@@ -271,16 +271,31 @@ internal static class SelfTests
                 "Missing or contradictory service reservation must abort.");
         }
 
-        // Coordinator: unavailable client pipe falls through to the authenticated service endpoint.
+        // Running clients must acknowledge; service-only maintenance cannot save their reconnect intent.
+        var missingClientPipe = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport([1], new(false, false, false, false, "", false, "Unavailable"),
+                ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        Check(missingClientPipe.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main], 1).ShouldAbort,
+            "Running client without acknowledgement cannot fall back to service-only maintenance.");
+        foreach (int[] sessions in new int[][] { [2], [1, 2] })
+        {
+            var otherSession = new MaintenanceCoordinator(
+                new FakeMaintenanceTransport(sessions, new(true, true, true, true, "Soft", true, null),
+                    ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+            Check(otherSession.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main], 1).ShouldAbort,
+                "Cross-session client maintenance must be rejected.");
+        }
+
+        // Coordinator: service-only endpoint when no client is running.
         var spoofFallbackCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
-                sessions: [1],
+                sessions: [],
                 handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "Client pipe unavailable"),
                 controlOutcome: ServiceControlOutcome.Succeeded),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
         MaintenancePreparationResult spoofFallbackPrep = spoofFallbackCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
         Check(!spoofFallbackPrep.ShouldAbort && !spoofFallbackPrep.UsedClientPipe && spoofFallbackPrep.UsedServiceControl && spoofFallbackPrep.IsPersistentProtectionVerified,
-            "Unavailable client pipe must fall through to the service endpoint.");
+            "Service-only maintenance must be available without a running client.");
         var spoofedEndpoint = new MaintenanceCoordinator(
             new FakeMaintenanceTransport([1], new(true, false, false, false, "", false, "Unexpected server identity"),
                 ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
@@ -323,7 +338,7 @@ internal static class SelfTests
         // Coordinator: legacy client/service (no pipe + ERROR_INVALID_SERVICE_CONTROL) -> warns and does not falsely claim protection
         var legacyUnprotectedCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
-                sessions: [1],
+                sessions: [],
                 handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "not found"),
                 controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
@@ -334,7 +349,7 @@ internal static class SelfTests
         // Coordinator: legacy client/service with live Advanced WFP filters -> truthfully verifies existing persistent filters
         var legacyAdvancedCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
-                sessions: [1],
+                sessions: [],
                 handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "not found"),
                 controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));

@@ -209,9 +209,14 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
 internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IWfpVerifier wfpVerifier)
 {
-    public MaintenancePreparationResult PrepareBeforeStop(string versionRoot, IReadOnlyList<string> runningServices)
+    public MaintenancePreparationResult PrepareBeforeStop(string versionRoot, IReadOnlyList<string> runningServices, int? installerSessionId = null)
     {
         int[] sessions = transport.GetRunningClientSessionIds(versionRoot);
+        // The parent can only restart a client under its original Windows login.
+        // Never close another login's client, or negotiate with only one of several sessions.
+        if (sessions.Length > 1 || (installerSessionId.HasValue && sessions.Any(id => id != installerSessionId.Value)))
+            return new(true, "Proton VPN is running in another Windows session. Close that session's client intentionally before retrying.",
+                false, false, false, false, false, "Unsupported cross-session maintenance.");
         bool mainServiceRunning = runningServices.Any(s => s.Equals(VpnServices.Main, StringComparison.OrdinalIgnoreCase));
 
         if (sessions.Length > 0)
@@ -289,7 +294,12 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             }
         }
 
-        // Client was either not running or is a legacy client without the maintenance pipe.
+        // A running client must save its own connection intent before teardown.
+        // A service-only request cannot perform that step, even with verified WFP rules.
+        if (sessions.Length > 0)
+            return new(true, "The running Proton VPN client did not provide a maintenance acknowledgement. Open or restart the compatible client and retry; for a legacy upgrade, disconnect and exit intentionally first.",
+                false, false, false, false, false, "Running client maintenance endpoint unavailable.");
+
         if (mainServiceRunning)
         {
             ServiceControlOutcome controlOutcome = transport.SendServiceMaintenanceControl();

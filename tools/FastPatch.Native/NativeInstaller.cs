@@ -177,7 +177,7 @@ internal static class NativeInstaller
                     MaintenancePreparationResult? recoveryMaintenance = null;
                     if (recoveryRunning.Length > 0 || VpnProcesses.IsClientRunning(oldVersion))
                     {
-                        recoveryMaintenance = recoveryCoordinator.PrepareBeforeStop(oldVersion, recoveryRunning);
+                        recoveryMaintenance = recoveryCoordinator.PrepareBeforeStop(oldVersion, recoveryRunning, Process.GetCurrentProcess().SessionId);
                         Console.WriteLine(recoveryMaintenance.StatusSummary);
                         if (recoveryMaintenance.ShouldAbort)
                         {
@@ -226,7 +226,11 @@ internal static class NativeInstaller
             return restartClient ? 10 : 0;
         }
 
-        restartClient |= VpnProcesses.IsClientRunning(versionRoot);
+        int installerSessionId = Process.GetCurrentProcess().SessionId;
+        int[] clientSessions = VpnProcesses.GetRunningClientSessionIds(versionRoot);
+        if (clientSessions.Any(id => id != installerSessionId))
+            throw new IOException("Proton VPN is running in another Windows session; refusing to interrupt that session.");
+        restartClient |= clientSessions.Length > 0;
         var running = services.Running();
 
         // Record restart intent before the first action that may disconnect or close the client.
@@ -234,7 +238,7 @@ internal static class NativeInstaller
         var maintenanceCoordinator = new MaintenanceCoordinator(new WindowsMaintenanceTransport(services), new WfpVerifier());
         try
         {
-            MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running);
+            MaintenancePreparationResult maintenance = maintenanceCoordinator.PrepareBeforeStop(versionRoot, running, installerSessionId);
             Console.WriteLine(maintenance.StatusSummary);
             if (maintenance.ShouldAbort)
                 throw new IOException(maintenance.AbortReason ?? "Maintenance shutdown verification failed.");
