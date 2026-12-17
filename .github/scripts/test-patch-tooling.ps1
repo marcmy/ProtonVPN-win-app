@@ -504,6 +504,58 @@ function Test-InstallerRuntimeDataPreservation {
         'Installer rollback removed the WireGuard runtime configuration.'
 }
 
+function Test-ContentAwarePatchCopy {
+    $fixture = Join-Path $testRoot 'content-aware-copy'
+    $payload = Join-Path $fixture 'payload'
+    $target = Join-Path $fixture 'target'
+    Write-TestText (Join-Path $payload 'Same.dll') 'identical binary'
+    Write-TestText (Join-Path $target 'Same.dll') 'identical binary'
+    Write-TestText (Join-Path $payload 'Changed.dll') 'new binary'
+    Write-TestText (Join-Path $target 'Changed.dll') 'old binary'
+    Write-TestText (Join-Path $payload 'UI/New.xbf') 'new resource'
+    Write-TestText (Join-Path $payload 'patch-manifest.json') '{}'
+    $same = Join-Path $target 'Same.dll'
+    $changed = Join-Path $target 'Changed.dll'
+    [IO.File]::SetLastWriteTimeUtc($same, [datetime]'2020-01-01')
+    $originalTime = [IO.File]::GetLastWriteTimeUtc($same)
+    $tokens = $null
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile($installerScript, [ref]$tokens, [ref]$errors)
+    Assert-Condition ($errors.Count -eq 0) 'Installer parse failure.'
+    foreach ($name in @('Get-Sha256HexFromFile', 'Get-PatchCopyPlan', 'Install-PatchCopyPlan')) {
+        $definition = $ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name}, $true)
+        Assert-Condition ($null -ne $definition) "Missing installer function $name"
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $manifest = [pscustomobject]@{ files = @(
+        foreach ($name in @('Same.dll', 'Changed.dll', 'UI/New.xbf')) {
+            [pscustomobject]@{ path = $name; sha256 = Get-Sha256HexFromFile -Path (Join-Path $payload $name) }
+        }
+    ) }
+    $sameLock = [IO.File]::Open($same, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $changedLock = [IO.File]::Open($changed, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $rejected = $false
+            try { $null = @(Get-PatchCopyPlan -PayloadRoot $payload -TargetDirectory $target -Manifest $manifest) }
+            catch { if ($_.Exception.Message -like "*Cannot update 'Changed.dll'*") { $rejected = $true } else { throw } }
+            Assert-Condition $rejected 'Changed locked file was not rejected before copying.'
+            Assert-Condition ((Get-Content $changed -Raw) -eq 'old binary') 'Preflight changed the installed file.'
+            Assert-Condition (-not (Test-Path (Join-Path $target 'UI/New.xbf'))) 'Preflight copied new files.'
+        } finally { $changedLock.Dispose() }
+
+        $plan = @(Get-PatchCopyPlan -PayloadRoot $payload -TargetDirectory $target -Manifest $manifest)
+        Assert-Condition ($plan.Count -eq 3) 'Unexpected copy plan size.'
+        Assert-Condition (@($plan | Where-Object RelativePath -eq 'Same.dll').Count -eq 0) 'Byte-identical locked DLL was included.'
+        Install-PatchCopyPlan -Plan $plan
+        Assert-Condition ((Get-Content $changed -Raw) -eq 'new binary') 'Changed binary was not installed.'
+        Assert-Condition (Test-Path (Join-Path $target 'UI/New.xbf')) 'New resource was omitted.'
+        Assert-Condition ([IO.File]::GetLastWriteTimeUtc($same) -eq $originalTime) 'Identical binary timestamp was modified.'
+        Assert-Condition (@(Get-PatchCopyPlan -PayloadRoot $payload -TargetDirectory $target -Manifest $manifest).Count -eq 0) 'Reapplying the same payload was not a no-op.'
+    } finally { $sameLock.Dispose() }
+    Write-Host 'Content-aware copy regression passed.'
+}
+
 function Test-CompleteForkPort {
     $fixtureRoot = Join-Path $testRoot 'future-port'
     $workingRepo = Join-Path $fixtureRoot 'working'
@@ -1178,6 +1230,7 @@ try {
     Test-VersionStamping
     Test-PackageComposition
     Test-InstallerRuntimeDataPreservation
+    Test-ContentAwarePatchCopy
     Test-CompleteForkPort
     Test-RedundantForkChangeCleanup
     Test-KnownBackportCleanupFailsClosed
