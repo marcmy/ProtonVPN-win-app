@@ -197,7 +197,9 @@ function Get-RuntimePackageClosure {
         [pscustomobject] $Dependencies,
 
         [Parameter(Mandatory = $true)]
-        [hashtable] $ChangedPackageIds
+        [hashtable] $ChangedPackageIds,
+
+        [switch] $IncludeWindowsSdkRuntimePack
     )
 
     $runtimeTargetName = [string] $Dependencies.runtimeTarget.name
@@ -242,7 +244,10 @@ function Get-RuntimePackageClosure {
     $visited = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 
     foreach ($entry in $entries.Values | Sort-Object Id, Version) {
-        if ($entry.Type -eq 'package' -and $ChangedPackageIds.ContainsKey($entry.Id)) {
+        # SDK projections are implicit runtime packs, not central PackageVersion entries.
+        if (($entry.Type -eq 'package' -and $ChangedPackageIds.ContainsKey($entry.Id)) -or
+            ($IncludeWindowsSdkRuntimePack -and $entry.Type -eq 'runtimepack' -and
+                $entry.Id -eq 'runtimepack.Microsoft.Windows.SDK.NET.Ref')) {
             $queue.Enqueue($entry.Key)
         }
     }
@@ -446,7 +451,9 @@ function Stage-DependencyGraph {
     )
 
     $dependencies = Get-DependencyDocument -Path $DependenciesPath
-    $closure = Get-RuntimePackageClosure -Dependencies $dependencies -ChangedPackageIds $changedPackageIds
+    # Both executables share the version directory. The client SDK is authoritative;
+    # a service-only patch must not downgrade that projection.
+    $closure = Get-RuntimePackageClosure -Dependencies $dependencies -ChangedPackageIds $changedPackageIds -IncludeWindowsSdkRuntimePack:($GraphName -eq 'client')
 
     $graphAssets = [ordered]@{ runtime = [ordered]@{}; native = [ordered]@{}; resources = [ordered]@{} }
     foreach ($packageKey in $closure.PackageKeys) {
@@ -486,6 +493,21 @@ function Stage-DependencyGraph {
                     -DestinationPath $destination `
                     -PackageIdentity $packageKey `
                     -AssetPath $asset.Name
+                if ($entry.Type -eq 'runtimepack' -and $entry.Id -eq 'runtimepack.Microsoft.Windows.SDK.NET.Ref') {
+                    if ($kind -ne 'runtime' -or $destination -notin @('Microsoft.Windows.SDK.NET.dll', 'Microsoft.Windows.UI.Xaml.dll', 'WinRT.Runtime.dll')) {
+                        throw "Unexpected Windows SDK projection asset '$destination' from '$packageKey'."
+                    }
+                    $declaredVersion = $asset.Value.PSObject.Properties['assemblyVersion']
+                    if ($null -eq $declaredVersion -or [string]::IsNullOrWhiteSpace([string] $declaredVersion.Value)) {
+                        throw "Windows SDK projection '$destination' has no declared assembly version."
+                    }
+                    $assembly = [Reflection.AssemblyName]::GetAssemblyName($sourcePath)
+                    if ($assembly.Name -ne [IO.Path]::GetFileNameWithoutExtension($destination) -or
+                        $assembly.Version -ne [version] $declaredVersion.Value) {
+                        throw "Windows SDK projection '$destination' does not match its dependency manifest: expected $($declaredVersion.Value), found $($assembly.FullName)."
+                    }
+                }
+
                 $normalizedDestination = $destination.Replace('\\', '/')
                 $targetPath = Join-Path $stageDir ($normalizedDestination.Replace('/', [System.IO.Path]::DirectorySeparatorChar))
                 $targetParent = Split-Path -Path $targetPath -Parent
@@ -595,19 +617,17 @@ function Stage-DependencyGraph {
     })
 }
 
-if ($changedPackageIds.Count -gt 0) {
-    if ($BuildMode -in @('client', 'both')) {
-        Stage-DependencyGraph `
-            -GraphName 'client' `
-            -DependenciesPath $ClientDependenciesPath `
-            -OutputDirectory $clientOutputDir
-    }
-    if ($BuildMode -in @('service', 'both')) {
-        Stage-DependencyGraph `
-            -GraphName 'service' `
-            -DependenciesPath $ServiceDependenciesPath `
-            -OutputDirectory $serviceOutputDir
-    }
+if ($BuildMode -in @('client', 'both')) {
+    Stage-DependencyGraph `
+        -GraphName 'client' `
+        -DependenciesPath $ClientDependenciesPath `
+        -OutputDirectory $clientOutputDir
+}
+if ($changedPackageIds.Count -gt 0 -and $BuildMode -in @('service', 'both')) {
+    Stage-DependencyGraph `
+        -GraphName 'service' `
+        -DependenciesPath $ServiceDependenciesPath `
+        -OutputDirectory $serviceOutputDir
 }
 
 $actualStageFiles = @(Get-ChildItem -LiteralPath $stageDir -Recurse -File | Sort-Object FullName)

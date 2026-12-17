@@ -138,6 +138,88 @@ function Test-RuntimeDependencyClosure {
     return [ordered]@{ Stage = $stageDir; Metadata = $metadataPath }
 }
 
+function Test-WindowsSdkRuntimePack {
+    $fixture = Join-Path $testRoot 'windows-sdk-runtimepack'
+    $props = Join-Path $fixture 'packages.props'
+    $client = Join-Path $fixture 'client'
+    $service = Join-Path $fixture 'service'
+    $stage = Join-Path $fixture 'stage'
+    $metadataPath = Join-Path $fixture 'metadata.json'
+    Write-PackageProps $props @{ 'Unchanged.Package' = '1.0.0' }
+    $project = Join-Path $fixture 'assembly/SdkFixture.csproj'
+    Write-TestText $project '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>'
+    Write-TestText (Join-Path (Split-Path $project) 'Fixture.cs') 'public sealed class ProjectionFixture { }'
+    & dotnet build $project -p:AssemblyName=Microsoft.Windows.SDK.NET -p:AssemblyVersion=10.0.26100.38 -o $client --nologo | Out-Host
+    Assert-Condition ($LASTEXITCODE -eq 0) 'Could not build SDK projection fixture.'
+    $winrtOutput = Join-Path $fixture 'winrt-output'
+    & dotnet build $project -p:AssemblyName=WinRT.Runtime -p:AssemblyVersion=2.2.0.0 -o $winrtOutput --nologo | Out-Host
+    Assert-Condition ($LASTEXITCODE -eq 0) 'Could not build WinRT projection fixture.'
+    Copy-Item (Join-Path $winrtOutput 'WinRT.Runtime.dll') $client
+
+    $targetName = '.NETCoreApp,Version=v10.0/win-x64'
+    $packKey = 'runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.26100.57'
+    $coreKey = 'runtimepack.Microsoft.NETCore.App.Runtime.win-x64/10.0.0'
+    $target = [ordered]@{
+        $packKey = [ordered]@{ runtime = [ordered]@{
+            'Microsoft.Windows.SDK.NET.dll' = [ordered]@{ assemblyVersion = '10.0.26100.38' }
+            'WinRT.Runtime.dll' = [ordered]@{ assemblyVersion = '2.2.0.0' }
+        } }
+        $coreKey = [ordered]@{ runtime = [ordered]@{ 'coreclr.dll' = [ordered]@{} } }
+    }
+    $document = [ordered]@{
+        runtimeTarget = [ordered]@{ name = $targetName }
+        targets = [ordered]@{ $targetName = $target }
+        libraries = [ordered]@{
+            $packKey = [ordered]@{ type = 'runtimepack' }
+            $coreKey = [ordered]@{ type = 'runtimepack' }
+        }
+    }
+    $clientDeps = Join-Path $client 'ProtonVPN.Client.deps.json'
+    Write-TestText $clientDeps ($document | ConvertTo-Json -Depth 12)
+    $serviceDeps = Join-Path $service 'ProtonVPNService.deps.json'
+    Write-TestText $serviceDeps ((Get-Content $clientDeps -Raw).Replace('26100', '22621'))
+    $stageArgs = @{
+        CurrentPackagesPath = $props
+        BaselinePackagesPath = $props
+        UpstreamBaseCommit = ('a' * 40)
+        ClientDependenciesPath = $clientDeps
+        ClientOutputDirectory = $client
+        ServiceDependenciesPath = $serviceDeps
+        ServiceOutputDirectory = $service
+        StageDirectory = $stage
+        MetadataPath = $metadataPath
+    }
+    & $stageRuntimeScript -BuildMode both @stageArgs
+    $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
+    Assert-Condition (@($metadata.changedDirectPackages).Count -eq 0) 'Fixture unexpectedly has a central package delta.'
+    Assert-Condition (@($metadata.files).Count -eq 2) 'SDK pack was omitted or unrelated core runtime files were staged.'
+    foreach ($name in @('Microsoft.Windows.SDK.NET.dll', 'WinRT.Runtime.dll')) {
+        Assert-Condition (Test-Path (Join-Path $stage $name) -PathType Leaf) "SDK projection missing: $name"
+        Assert-Condition ($null -ne $metadata.dependencyManifestOverlays[0].assets.runtime.PSObject.Properties[$name]) "SDK projection missing from client overlay: $name"
+    }
+    Assert-Condition (@($metadata.runtimePackages | Where-Object id -eq 'runtimepack.Microsoft.Windows.SDK.NET.Ref').Count -eq 1) 'SDK pack provenance omitted.'
+    # Force both graphs through dependency traversal even with no matching package
+    # roots, to prove the lower service SDK pack cannot collide with the client.
+    $changedProps = Join-Path $fixture 'changed.props'
+    Write-PackageProps $changedProps @{ 'Unchanged.Package' = '2.0.0' }
+    $stageArgs.CurrentPackagesPath = $changedProps
+    & $stageRuntimeScript -BuildMode both @stageArgs
+    $metadata = Get-Content $metadataPath -Raw | ConvertFrom-Json
+    Assert-Condition (@($metadata.files).Count -eq 2) 'Service graph interfered with the client SDK projection.'
+    Assert-Condition (@($metadata.dependencyManifestOverlays).Count -eq 2) 'Both graphs were not evaluated.'
+    & $stageRuntimeScript -BuildMode service @stageArgs
+    Assert-Condition (@(Get-ChildItem $stage -File -Recurse).Count -eq 0) 'Service-only patch attempted to downgrade the client projection.'
+
+    # A mismatched file must fail the build, not ship another unlaunchable patch.
+    $target[$packKey].runtime['Microsoft.Windows.SDK.NET.dll'].assemblyVersion = '10.0.22621.38'
+    Write-TestText $clientDeps ($document | ConvertTo-Json -Depth 12)
+    $rejected = $false
+    try { & $stageRuntimeScript -BuildMode client @stageArgs }
+    catch { if ($_.Exception.Message -like '*does not match its dependency manifest*') { $rejected = $true } else { throw } }
+    Assert-Condition $rejected 'An incompatible SDK projection was accepted.'
+    Write-Host 'Windows SDK runtime pack regression tests passed.'
+}
+
 function Test-CompletePackaging {
     param([System.Collections.IDictionary] $RuntimeFixture)
 
@@ -418,6 +500,7 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "FastPatch secure staging tests failed with exit code $LASTEXITCODE."
     }
+    Test-WindowsSdkRuntimePack
     $runtimeFixture = Test-RuntimeDependencyClosure
     Test-CompletePackaging $runtimeFixture
     Write-Host 'Complete FastPatch regression tests passed.'
