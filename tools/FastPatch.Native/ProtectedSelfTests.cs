@@ -22,7 +22,21 @@ internal static class ProtectedSelfTests
             Directory.CreateDirectory(version);
             string existing = Path.Combine(version, "Changed.dll");
             string newFile = Path.Combine(version, "new", "New.dll");
+            // Model a real Program Files installation: users can read version
+            // files but never modify them, while the rollback directory is private.
+            var users = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+            var versionInfo = new DirectoryInfo(version);
+            var versionAcl = versionInfo.GetAccessControl();
+            versionAcl.AddAccessRule(new FileSystemAccessRule(users, FileSystemRights.ReadAndExecute,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit, PropagationFlags.None, AccessControlType.Allow));
+            versionInfo.SetAccessControl(versionAcl);
             File.WriteAllText(existing, "old");
+            var existingInfo = new FileInfo(existing);
+            var explicitAcl = existingInfo.GetAccessControl();
+            explicitAcl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                FileSystemRights.Read, AccessControlType.Allow));
+            existingInfo.SetAccessControl(explicitAcl);
+            string initialAcl = ReadAcl(existing);
             ProtectedPaths.CheckTree(root);
             byte[] bytes = System.Text.Encoding.UTF8.GetBytes("new");
             byte[] added = System.Text.Encoding.UTF8.GetBytes("added");
@@ -39,6 +53,7 @@ internal static class ProtectedSelfTests
             recovery.Rollback();
             recovery.Finish();
             Check(File.ReadAllText(existing) == "old" && !Directory.Exists(Path.GetDirectoryName(newFile)), "Recovery did not restore original files.");
+            Check(ReadAcl(existing) == initialAcl, "Rollback lost original file ACL.");
             tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
             tx.Prepare(plan);
             string id = Path.GetFileName(fixture)[".FastPatchTest-".Length..];
@@ -51,15 +66,35 @@ internal static class ProtectedSelfTests
             }
             recovery = NativeTransaction.Open(root, state) ?? throw new IOException("Interrupted worker lost journal.");
             Check(!recovery.Committed && File.ReadAllText(existing) == "new" && File.Exists(newFile), "Crash worker did not apply files.");
+            Check(ReadAcl(existing) == initialAcl && UserReadable(newFile, users), "Interrupted replacement lost readable ACL.");
             recovery.Rollback();
             recovery.Finish();
             Check(File.ReadAllText(existing) == "old" && !File.Exists(newFile), "Recovery after process exit failed.");
+            Check(ReadAcl(existing) == initialAcl, "Crash recovery lost original file ACL.");
             tx = NativeTransaction.Begin(root, state, "5.1.10", [], false);
             tx.Prepare(plan);
             tx.Apply(plan);
             recovery = NativeTransaction.Open(root, state) ?? throw new IOException("Missing committed journal.");
             Check(recovery.Committed && File.ReadAllText(existing) == "new" && File.ReadAllText(newFile) == "added", "Committed transaction invalid.");
             recovery.Finish();
+            Check(ReadAcl(existing) == initialAcl, "Committed replacement lost original file ACL.");
+            Check(UserReadable(newFile, users), "New file did not inherit user-readable ACL.");
+
+            // Simulate a stale inherited allow ACE which Windows will not
+            // recreate from the current parent. Preserve it explicitly.
+            string stale = Path.Combine(version, "StaleAcl.dll");
+            File.WriteAllText(stale, "test");
+            var staleAcl = new RawSecurityDescriptor(ReadAcl(stale));
+            var trustedInstaller = new SecurityIdentifier("S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464");
+            staleAcl.DiscretionaryAcl!.InsertAce(staleAcl.DiscretionaryAcl.Count,
+                new CommonAce(AceFlags.Inherited, AceQualifier.AccessAllowed,
+                    (int)FileSystemRights.FullControl, trustedInstaller, false, null));
+            NativeTransaction.RestoreAcl(stale, staleAcl.GetSddlForm(AccessControlSections.Access));
+            Check(new FileInfo(stale).GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier))
+                .Cast<FileSystemAccessRule>().Any(rule => rule.IdentityReference.Equals(trustedInstaller) &&
+                    rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & FileSystemRights.FullControl) == FileSystemRights.FullControl),
+                "Stale inherited TrustedInstaller grant was lost.");
+            ProtectedPaths.Check(stale);
 
             string hardLink = Path.Combine(version, "link.dll");
             if (!CreateHardLinkW(hardLink, existing, IntPtr.Zero)) throw new IOException("Unable to create hardlink test fixture.");
@@ -107,6 +142,14 @@ internal static class ProtectedSelfTests
         pending.Apply(plan, n => { if (n == 2) Environment.Exit(42); });
         throw new IOException("Crash worker did not terminate.");
     }
+
+    private static string ReadAcl(string path) => new FileInfo(path).GetAccessControl(AccessControlSections.Access)
+        .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+
+    private static bool UserReadable(string path, SecurityIdentifier users) => new FileInfo(path)
+        .GetAccessControl().GetAccessRules(true, true, typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+        .Any(rule => rule.IdentityReference.Equals(users) && rule.AccessControlType == AccessControlType.Allow &&
+            (rule.FileSystemRights & FileSystemRights.ReadData) != 0);
 
     private static void Check(bool condition, string text) { if (!condition) throw new IOException(text); }
     private static void Reject(Action action, string name)

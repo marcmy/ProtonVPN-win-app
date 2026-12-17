@@ -31,14 +31,27 @@ internal static class NativeInstaller
             int code = process.ExitCode;
             if (code is 10 or 11)
             {
-                string client = Path.Combine(ProtectedPaths.InstallRoot, "v" + payload.Version, "ProtonVPN.Client.exe");
+                string versionRoot = Path.Combine(ProtectedPaths.InstallRoot, "v" + payload.Version);
+                string client = Path.Combine(versionRoot, "ProtonVPN.Client.exe");
                 try
                 {
-                    if (File.Exists(client) && !Process.GetProcessesByName("ProtonVPN.Client").Any())
-                        using (Process.Start(new ProcessStartInfo(client) { UseShellExecute = false,
-                            WorkingDirectory = Path.GetDirectoryName(client)! })) { }
+                    if (!VpnProcesses.IsClientRunning(versionRoot))
+                    {
+                        using var restarted = Process.Start(new ProcessStartInfo(client) { UseShellExecute = false,
+                            WorkingDirectory = versionRoot }) ?? throw new IOException("Client process did not start.");
+                        // Distinguish an immediately crashing UI from successful patching.
+                        if (restarted.WaitForExit(5000) && !VpnProcesses.IsClientRunning(versionRoot))
+                            throw new IOException($"Client exited with code {restarted.ExitCode}.");
+                    }
+                    if (!VpnProcesses.IsClientRunning(versionRoot))
+                        throw new IOException("No running client found after restart.");
+                    Console.WriteLine("Proton VPN client restarted under the original user account.");
                 }
-                catch (Exception ex) { Console.Error.WriteLine($"Could not restart the unelevated client: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Could not restart the unelevated client: {ex.Message}");
+                    return code == 10 ? 2 : 1;
+                }
                 return code == 10 ? 0 : 1;
             }
             return code;

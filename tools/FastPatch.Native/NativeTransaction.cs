@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.AccessControl;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -64,7 +65,13 @@ internal sealed class NativeTransaction
             string relative = Paths.Relative(Payload.Required(entry, "path"));
             if (!unique.Add(relative) || !Allowed(relative, false)) throw new InvalidDataException("Invalid recovery path.");
             _ = ReadHash(entry, "new");
-            if (entry["old"] != null) _ = ReadHash(entry, "old");
+            if (entry["old"] != null)
+            {
+                _ = ReadHash(entry, "old");
+                if (entry["oldAcl"] is not JsonValue acl || !acl.TryGetValue<string>(out var sddl))
+                    throw new InvalidDataException("Recovery journal lacks original file permissions.");
+                _ = new RawSecurityDescriptor(sddl);
+            }
         }
         foreach (var node in journal["directories"]!.AsArray())
             if (!Allowed(Paths.Relative(node!.GetValue<string>()), true))
@@ -126,7 +133,7 @@ internal sealed class NativeTransaction
             if (!Allowed(item.Relative, false)) throw new IOException($"Invalid transaction path: {item.Relative}");
             ProtectedPaths.CheckTreePath(root, item.Destination);
             if (item.Existed != File.Exists(item.Destination)) throw new IOException("Destination existence changed during planning.");
-            string? old = null;
+            string? old = null, oldAcl = null;
             if (item.Existed)
             {
                 try
@@ -144,11 +151,15 @@ internal sealed class NativeTransaction
                 }
                 ProtectedPaths.Check(snapshot);
                 old = Hashing.File(snapshot);
+                oldAcl = ReadAcl(item.Destination);
                 if (!Hashing.Equal(old, Hashing.File(item.Destination))) throw new IOException("Snapshot verification failed.");
             }
             for (string? parent = Path.GetDirectoryName(item.Destination); parent != null && !Directory.Exists(parent); parent = Path.GetDirectoryName(parent))
                 dirs.Add(Path.GetRelativePath(root, parent).Replace('\\', '/'));
-            entries.Add((JsonNode)new JsonObject { ["path"] = item.Relative, ["old"] = old, ["new"] = item.Hash });
+            string temporary = StagingPath(item.Destination);
+            if (File.Exists(temporary) || Directory.Exists(temporary))
+                throw new IOException("Unexpected transaction staging path.");
+            entries.Add((JsonNode)new JsonObject { ["path"] = item.Relative, ["old"] = old, ["oldAcl"] = oldAcl, ["new"] = item.Hash });
         }
         journal["entries"] = entries;
         journal["directories"] = new JsonArray(dirs.OrderBy(x => x.Length).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray());
@@ -168,9 +179,12 @@ internal sealed class NativeTransaction
             if (Payload.Required(entry, "path") != item.Relative || !Hashing.Equal(ReadHash(entry, "new"), item.Hash))
                 throw new InvalidDataException("Plan differs from journal.");
             string? old = entry["old"]?.GetValue<string>();
+            string? oldAcl = entry["oldAcl"]?.GetValue<string>();
             AssertCurrent(item.Destination, old);
+            if (oldAcl != null && !EquivalentAcl(ReadAcl(item.Destination), oldAcl))
+                throw new IOException("Destination permissions changed unexpectedly.");
             using var input = item.Open();
-            Replace(item.Destination, input, item.Hash, old != null);
+            Replace(item.Destination, input, item.Hash, old != null, oldAcl);
             count++;
             after?.Invoke(count);
             if (count % 25 == 0 || count == entries.Count) Console.WriteLine($"Installed {count}/{entries.Count} changed files.");
@@ -185,38 +199,122 @@ internal sealed class NativeTransaction
         if (hash == null ? File.Exists(destination) : !File.Exists(destination) || !Hashing.Equal(Hashing.File(destination), hash))
             throw new IOException($"Destination changed unexpectedly: {destination}");
     }
-    private void Replace(string destination, Stream source, string hash, bool existed)
+    private static string ReadAcl(string path) => new FileInfo(path)
+        .GetAccessControl(AccessControlSections.Access)
+        .GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+
+    // Windows can recompute inherited ACEs on a new file. Compare the
+    // access rules, not the textual SDDL or the inherited bit of an ACE.
+    // Preserve DACL protection and deny ordering; only all-allow DACLs
+    // may be compared without regard to order.
+    private static bool EquivalentAcl(string actual, string expected)
+    {
+        var a = new RawSecurityDescriptor(actual);
+        var b = new RawSecurityDescriptor(expected);
+        if ((a.ControlFlags & ControlFlags.DiscretionaryAclProtected) !=
+            (b.ControlFlags & ControlFlags.DiscretionaryAclProtected)) return false;
+        if (a.DiscretionaryAcl is null || b.DiscretionaryAcl is null) return false;
+        string[] Keys(RawAcl acl) => acl.Cast<GenericAce>().Select(AceKey).ToArray();
+        var x = Keys(a.DiscretionaryAcl);
+        var y = Keys(b.DiscretionaryAcl);
+        if (AllAllow(a.DiscretionaryAcl) && AllAllow(b.DiscretionaryAcl))
+            return x.OrderBy(k => k, StringComparer.Ordinal).SequenceEqual(y.OrderBy(k => k, StringComparer.Ordinal));
+        return x.SequenceEqual(y);
+    }
+
+    private static string AceKey(GenericAce ace)
+    {
+        byte[] data = new byte[ace.BinaryLength];
+        ace.GetBinaryForm(data, 0);
+        data[1] &= unchecked((byte)~(byte)AceFlags.Inherited);
+        return Convert.ToHexString(data);
+    }
+
+    private static bool AllAllow(RawAcl acl) => acl.Cast<GenericAce>().All(ace =>
+        ace is CommonAce common && common.AceQualifier == AceQualifier.AccessAllowed && !common.IsCallback);
+
+    internal static void RestoreAcl(string path, string sddl)
+    {
+        var security = new FileSecurity();
+        security.SetSecurityDescriptorSddlForm(sddl, AccessControlSections.Access);
+        var info = new FileInfo(path);
+        info.SetAccessControl(security);
+        string actual = ReadAcl(path);
+        if (EquivalentAcl(actual, sddl)) return;
+        // A previously inherited allow ACE can be absent after inheritance is
+        // recalculated (e.g. after an administrative ACL reset). Restore only
+        // missing inherited allow rules as explicit rules, never discard or
+        // override an unexpected rule or reorder a DACL with deny ACEs.
+        var want = new RawSecurityDescriptor(sddl);
+        var have = new RawSecurityDescriptor(actual);
+        if (want.DiscretionaryAcl is null || have.DiscretionaryAcl is null ||
+            !AllAllow(want.DiscretionaryAcl) || !AllAllow(have.DiscretionaryAcl) ||
+            (want.ControlFlags & ControlFlags.DiscretionaryAclProtected) !=
+            (have.ControlFlags & ControlFlags.DiscretionaryAclProtected))
+            throw new IOException($"File permissions did not round-trip: {path}");
+        var missing = want.DiscretionaryAcl.Cast<GenericAce>().ToList();
+        foreach (GenericAce ace in have.DiscretionaryAcl)
+        {
+            int index = missing.FindIndex(x => AceKey(x) == AceKey(ace));
+            if (index < 0) throw new IOException($"Unexpected file permission: {path}");
+            missing.RemoveAt(index);
+        }
+        var repaired = info.GetAccessControl(AccessControlSections.Access);
+        foreach (GenericAce ace in missing)
+        {
+            if (ace is not CommonAce common || (ace.AceFlags & AceFlags.Inherited) == 0 ||
+                (ace.AceFlags & ~AceFlags.Inherited) != AceFlags.None)
+                throw new IOException($"Cannot restore inherited file permission: {path}");
+            repaired.AddAccessRule(new FileSystemAccessRule(common.SecurityIdentifier,
+                (FileSystemRights)common.AccessMask, AccessControlType.Allow));
+        }
+        info.SetAccessControl(repaired);
+        if (!EquivalentAcl(ReadAcl(path), sddl))
+            throw new IOException($"File permissions did not round-trip: {path}");
+    }
+
+    private string StagingPath(string destination) => Path.Combine(Path.GetDirectoryName(destination)!,
+        ".fastpatch-" + Payload.Required(journal, "id") + "-" +
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(destination.ToUpperInvariant()))));
+
+    private void RemoveStaging(string destination)
+    {
+        string temporary = StagingPath(destination);
+        if (!File.Exists(temporary)) return;
+        ProtectedPaths.CheckTreePath(root, temporary);
+        File.Delete(temporary);
+    }
+
+    private void Replace(string destination, Stream source, string hash, bool existed, string? oldAcl)
     {
         ProtectedPaths.CheckTreePath(root, destination);
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         ProtectedPaths.CheckTreePath(root, Path.GetDirectoryName(destination)!);
-        // Write into the private snapshot directory, not a user-selected location.
-        string temporary = Paths.Under(Snapshot, "replacement-" + Guid.NewGuid().ToString("N"));
+        // Stage alongside the destination so new files inherit the installation
+        // directory's ACL, not the private backup directory's ACL. Existing files
+        // receive their journaled ACL before publication.
+        string temporary = StagingPath(destination);
+        bool created = false;
         try
         {
             using (var output = File.Open(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                created = true;
                 source.CopyTo(output);
                 output.Flush(true);
             }
             ProtectedPaths.Check(temporary);
+            if (oldAcl != null) RestoreAcl(temporary, oldAcl);
+            ProtectedPaths.Check(temporary);
+            string expectedAcl = ReadAcl(temporary);
             if (!Hashing.Equal(Hashing.File(temporary), hash)) throw new IOException("Replacement hash mismatch.");
-            if (existed) File.Replace(temporary, destination, null);
-            else
-            {
-                // The private temporary has an admin-only inherited DACL. Copy
-                // into the protected destination so ordinary users can read it.
-                using (var input = File.Open(temporary, FileMode.Open, FileAccess.Read, FileShare.Read))
-                using (var output = File.Open(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    input.CopyTo(output);
-                    output.Flush(true);
-                }
-            }
+            if (!MoveFileExW(temporary, destination, (existed ? 0x1u : 0u) | 0x8u))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), $"Publish {destination}");
             ProtectedPaths.Check(destination);
+            if (!EquivalentAcl(ReadAcl(destination), expectedAcl)) throw new IOException("Installed file permissions mismatch.");
             if (!Hashing.Equal(Hashing.File(destination), hash)) throw new IOException("Installed hash mismatch.");
         }
-        finally { if (File.Exists(temporary)) File.Delete(temporary); }
+        finally { if (created) RemoveStaging(destination); }
     }
 
     public void Rollback()
@@ -229,22 +327,28 @@ internal sealed class NativeTransaction
             string relative = Payload.Required(entry, "path");
             string destination = Paths.Under(root, relative);
             ProtectedPaths.CheckTreePath(root, destination);
+            RemoveStaging(destination);
             string? old = entry["old"]?.GetValue<string>();
+            string? oldAcl = entry["oldAcl"]?.GetValue<string>();
             if (old == null)
             {
-                // A new file might have been interrupted mid-write. The
-                // administrator-only destination was absent when journaled.
+                // The destination was absent when journaled.
                 if (File.Exists(destination)) File.Delete(destination);
                 continue;
             }
-            if (File.Exists(destination) && Hashing.Equal(Hashing.File(destination), old)) continue;
+            if (File.Exists(destination) && Hashing.Equal(Hashing.File(destination), old))
+            {
+                if (!EquivalentAcl(ReadAcl(destination), oldAcl!)) RestoreAcl(destination, oldAcl!);
+                ProtectedPaths.Check(destination);
+                continue;
+            }
             if (File.Exists(destination) && !Hashing.Equal(Hashing.File(destination), ReadHash(entry, "new")))
                 throw new IOException($"Unexpected content during recovery: {relative}");
             string snapshot = Paths.Under(Snapshot, relative);
             ProtectedPaths.CheckTreePath(Snapshot, snapshot);
             if (!Hashing.Equal(Hashing.File(snapshot), old)) throw new IOException($"Rollback hash mismatch: {relative}");
             using var input = File.Open(snapshot, FileMode.Open, FileAccess.Read, FileShare.Read);
-            Replace(destination, input, old, File.Exists(destination));
+            Replace(destination, input, old, File.Exists(destination), oldAcl);
         }
         foreach (var node in journal["directories"]!.AsArray().Reverse())
         {
