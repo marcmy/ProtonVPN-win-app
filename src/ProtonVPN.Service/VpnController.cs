@@ -17,6 +17,7 @@
  * along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,8 +99,16 @@ public class VpnController : IVpnController
         _maintenanceShutdownCoordinator = maintenanceShutdownCoordinator;
     }
 
+    private IDisposable BeginConnectionOperation(CancellationToken cancelToken)
+    {
+        cancelToken.ThrowIfCancellationRequested();
+        return _maintenanceShutdownCoordinator.TryBeginOperation() ??
+            throw new InvalidOperationException("VPN service is preparing or awaiting maintenance shutdown.");
+    }
+
     public async Task Connect(ConnectionRequestIpcEntity connectionRequest, CancellationToken cancelToken)
     {
+        using IDisposable operation = BeginConnectionOperation(cancelToken);
         Ensure.NotNull(connectionRequest, nameof(connectionRequest));
         _controllerRetryManager.EnforceRetryId(connectionRequest);
 
@@ -135,11 +144,13 @@ public class VpnController : IVpnController
                 credentials.ClientKeyPair), cancelToken);
         }
 
+        cancelToken.ThrowIfCancellationRequested();
         _stateMachine.Connect(endpoints, config, credentials);
     }
 
     public async Task Disconnect(DisconnectionRequestIpcEntity disconnectionRequest, CancellationToken cancelToken)
     {
+        using IDisposable operation = BeginConnectionOperation(cancelToken);
         Ensure.NotNull(disconnectionRequest, nameof(disconnectionRequest));
         _controllerRetryManager.EnforceRetryId(disconnectionRequest);
 
@@ -159,8 +170,8 @@ public class VpnController : IVpnController
         Ensure.NotNull(request, nameof(request));
 
         _logger.Info<DisconnectLog>($"Maintenance shutdown requested (Reason: '{request.Reason}')");
-        MaintenanceShutdownResult result = await _stateMachine.PrepareMaintenanceShutdownAsync(request.Reason, cancelToken);
-        _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
+        MaintenanceShutdownResult result = await _maintenanceShutdownCoordinator.PrepareAsync(
+            token => _stateMachine.PrepareMaintenanceShutdownAsync(request.Reason, token), cancelToken);
 
         return new MaintenanceShutdownResponseIpcEntity
         {
@@ -176,6 +187,7 @@ public class VpnController : IVpnController
 
     public async Task UpdateLocalAgentTlsCredentialsAsync(LocalAgentTlsCredentialsIpcEntity credentialsIpcEntity, CancellationToken cancelToken)
     {
+        using IDisposable operation = BeginConnectionOperation(cancelToken);
         LocalAgentTlsCredentials? credentials = _entityMapper.Map<LocalAgentTlsCredentialsIpcEntity, LocalAgentTlsCredentials>(credentialsIpcEntity);
         if (string.IsNullOrEmpty(credentials?.ConnectionCertificate?.Pem))
         {
@@ -210,6 +222,7 @@ public class VpnController : IVpnController
 
     public async Task ApplySettings(MainSettingsIpcEntity settings, CancellationToken cancelToken)
     {
+        using IDisposable operation = BeginConnectionOperation(cancelToken);
         Ensure.NotNull(settings, nameof(settings));
         _serviceSettings.Apply(settings);
     }

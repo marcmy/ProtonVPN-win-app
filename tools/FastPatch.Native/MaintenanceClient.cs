@@ -54,7 +54,12 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
     public MaintenanceHandshakeResult TryRequestClientMaintenanceShutdown(string versionRoot, int sessionId, string reason)
     {
-        string pipeName = $"ProtonVPN-Maintenance-v1-Session-{sessionId}";
+        return RequestPipe($"ProtonVPN-Maintenance-v1-Session-{sessionId}",
+            Path.Combine(versionRoot, "ProtonVPN.Client.exe"), sessionId, "prepare-maintenance-shutdown", reason);
+    }
+
+    internal static MaintenanceHandshakeResult RequestPipe(string pipeName, string expectedImage, int sessionId, string command, string reason)
+    {
         try
         {
             // TokenImpersonationLevel.Identification prevents the unelevated client from impersonating this elevated worker.
@@ -69,13 +74,12 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
             // Bind the pipe endpoint to the authentic ProtonVPN.Client.exe binary in the target
             // installation directory so a same-user process cannot squat the pipe and spoof responses.
-            string expectedClientExe = Path.Combine(versionRoot, "ProtonVPN.Client.exe");
             if (!GetNamedPipeServerProcessId(client.SafePipeHandle, out uint serverPid) ||
-                !VpnProcesses.TryVerifyProcessIdentity(serverPid, expectedClientExe, sessionId))
+                !VpnProcesses.TryVerifyProcessIdentity(serverPid, expectedImage, sessionId))
             {
                 Console.Error.WriteLine($"Warning: Ignoring maintenance pipe '{pipeName}' owned by an unexpected process (PID {serverPid}).");
                 return new MaintenanceHandshakeResult(
-                    PipeAvailable: false,
+                    PipeAvailable: true,
                     Accepted: false,
                     WasConnectionActive: false,
                     WasKillSwitchArmed: false,
@@ -86,7 +90,7 @@ internal sealed class WindowsMaintenanceTransport(VpnServices services) : IMaint
 
             var payload = new JsonObject
             {
-                ["command"] = "prepare-maintenance-shutdown",
+                ["command"] = command,
                 ["reason"] = reason,
             };
 
@@ -263,14 +267,13 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             {
                 transport.WaitAfterServiceControl(TimeSpan.FromMilliseconds(500));
                 WfpVerificationResult wfp = wfpVerifier.VerifyProtonPersistentBlock();
-                // SCM confirms command delivery, not completion or the user's kill-switch mode.
-                // Absence of verified filters is not evidence that protection is unnecessary.
+                // An authenticated service acknowledgement is not a substitute for independent WFP verification.
                 if (!wfp.QuerySucceeded || !wfp.IsVerified)
                     return new(true, "Cannot establish protection through service-only maintenance. Open Proton VPN and retry with its maintenance-capable client. " +
                         (wfp.FailureReason ?? "Persistent filters not verified."),
                         false, true, false, false, false, "Service-only maintenance protection could not be verified.");
 
-                string summary = "Service maintenance command delivered; live persistent WFP block filters verified (IPv4 + IPv6).";
+                string summary = "Service maintenance acknowledged; live persistent WFP block filters verified (IPv4 + IPv6).";
 
                 return new MaintenancePreparationResult(
                     ShouldAbort: false,
@@ -286,19 +289,23 @@ internal sealed class MaintenanceCoordinator(IMaintenanceTransport transport, IW
             if (controlOutcome == ServiceControlOutcome.UnsupportedByLegacyService)
             {
                 WfpVerificationResult legacyWfp = wfpVerifier.VerifyProtonPersistentBlock();
-                string summary = legacyWfp.IsVerified
-                    ? "Legacy Proton VPN installation detected (maintenance shutdown unsupported); verified existing live persistent WFP block filters."
-                    : "WARNING: Legacy Proton VPN installation detected without maintenance-shutdown support, and no persistent WFP block filters were verified. " +
-                      "Protection is NOT guaranteed during this first upgrade; persistent maintenance protection will be active on subsequent updates.";
+                if (!legacyWfp.QuerySucceeded || !legacyWfp.IsVerified)
+                    return new(true, "Maintenance protocol unavailable and persistent protection could not be verified. " +
+                        "For a first upgrade, deliberately disconnect and exit Proton VPN, then stop its service or use the legacy installer if you accept the interruption.",
+                        false, false, true, false, false, "Unverified legacy or unavailable maintenance endpoint.");
+                // A missing endpoint does not establish that the service is legacy or quiescent.
+                // Even existing WFP filters can disappear if another client changes settings.
+                string summary = "Maintenance endpoint unavailable despite existing persistent filters. " +
+                    "Disconnect and exit Proton VPN, then stop its service before retrying.";
 
                 return new MaintenancePreparationResult(
-                    ShouldAbort: false,
-                    AbortReason: null,
+                    ShouldAbort: true,
+                    AbortReason: summary,
                     UsedClientPipe: false,
                     UsedServiceControl: false,
                     IsLegacyInstallation: true,
                     TunnelWasTornDownForMaintenance: false,
-                    IsPersistentProtectionVerified: legacyWfp.IsVerified,
+                    IsPersistentProtectionVerified: false,
                     StatusSummary: summary);
             }
 

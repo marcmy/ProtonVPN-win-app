@@ -200,6 +200,8 @@ internal static class NativeInstaller
                         recoveryCoordinator.VerifyRequiredProtection();
                     prior.Rollback();
                 }
+                if (!prior.Committed && !prior.NeedsFileRollback)
+                    recoveryServices.CancelMaintenanceReservation();
                 recoveryServices.Restore(servicesToRestore);
                 restartClient = prior.ClientWasRunning && prior.Version == payload.Version;
                 prior.Finish();
@@ -270,6 +272,8 @@ internal static class NativeInstaller
                 }
                 // If maintenance was rejected or interrupted before file preparation,
                 // leave any surviving connection alone and restore only the main service if needed.
+                if (!pending.Committed && !pending.NeedsFileRollback)
+                    services.CancelMaintenanceReservation();
                 services.Restore(pending.IsNegotiating
                     ? pending.RunningServices.Where(name => name != VpnServices.WireGuard)
                     : pending.RunningServices);

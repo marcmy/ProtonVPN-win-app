@@ -17,22 +17,107 @@
  * along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+using System;
+using System.Threading;
+using System.Threading.Tasks;
+using ProtonVPN.Service.StateMachine;
+
 namespace ProtonVPN.Service;
 
 public interface IMaintenanceShutdownCoordinator
 {
     bool IsMaintenanceShutdownRequested { get; }
-    void MarkMaintenanceShutdownRequested();
+    IDisposable? TryBeginOperation();
+    Task<MaintenanceShutdownResult> PrepareAsync(
+        Func<CancellationToken, Task<MaintenanceShutdownResult>> prepare, CancellationToken cancellationToken);
+    void CancelMaintenance();
 }
 
 internal sealed class MaintenanceShutdownCoordinator : IMaintenanceShutdownCoordinator
 {
+    private readonly object _sync = new();
+    private int _activeOperations;
+    private CancellationTokenSource? _preparation;
+    private bool _cancelRequested;
     private volatile bool _isMaintenanceShutdownRequested;
 
     public bool IsMaintenanceShutdownRequested => _isMaintenanceShutdownRequested;
 
-    public void MarkMaintenanceShutdownRequested()
+    public IDisposable? TryBeginOperation()
     {
-        _isMaintenanceShutdownRequested = true;
+        lock (_sync)
+        {
+            if (_preparation is not null || _isMaintenanceShutdownRequested)
+                return null;
+
+            _activeOperations++;
+            return new Operation(this);
+        }
+    }
+
+    public async Task<MaintenanceShutdownResult> PrepareAsync(
+        Func<CancellationToken, Task<MaintenanceShutdownResult>> prepare, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        CancellationTokenSource preparation;
+        lock (_sync)
+        {
+            if (_activeOperations != 0 || _preparation is not null || _isMaintenanceShutdownRequested)
+                throw new InvalidOperationException("VPN service is busy or maintenance is already pending.");
+
+            preparation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _preparation = preparation;
+            _cancelRequested = false;
+        }
+
+        try
+        {
+            MaintenanceShutdownResult result = await prepare(preparation.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (_cancelRequested)
+                    throw new OperationCanceledException("Maintenance reservation was cancelled.", preparation.Token);
+                preparation.Token.ThrowIfCancellationRequested();
+                _isMaintenanceShutdownRequested = true;
+            }
+            return result;
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                _preparation = null;
+            }
+            preparation.Dispose();
+        }
+    }
+
+    public void CancelMaintenance()
+    {
+        CancellationTokenSource? preparation;
+        lock (_sync)
+        {
+            _isMaintenanceShutdownRequested = false;
+            _cancelRequested = true;
+            preparation = _preparation;
+        }
+        // Cancellation must not remove WFP filters or modify user settings.
+        try { preparation?.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
+    private sealed class Operation(MaintenanceShutdownCoordinator owner) : IDisposable
+    {
+        private MaintenanceShutdownCoordinator? _owner = owner;
+
+        public void Dispose()
+        {
+            MaintenanceShutdownCoordinator? current = Interlocked.Exchange(ref _owner, null);
+            if (current is null) return;
+            lock (current._sync)
+            {
+                current._activeOperations--;
+            }
+        }
     }
 }

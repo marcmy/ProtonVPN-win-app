@@ -44,7 +44,6 @@ namespace ProtonVPN.Service;
 
 internal partial class VpnService : ServiceBase
 {
-    public const int SERVICE_CONTROL_MAINTENANCE_SHUTDOWN = 128;
 
     public CancellationToken CancellationToken { get; private set; }
 
@@ -135,6 +134,7 @@ internal partial class VpnService : ServiceBase
             }
 
             _grpcServer.CreateAndStart();
+            _ = new MaintenanceServicePipe(_maintenanceShutdownCoordinator, _vpnConnectionStateMachine, _logger, CancellationToken);
             _proTunManager.InitializeAsync().FireAndForget();
 
             TriggerDisconnectAsync().FireAndForget();
@@ -147,37 +147,6 @@ internal partial class VpnService : ServiceBase
             _logger.Error<AppServiceStartFailedLog>("An error occurred when starting VPN Service.", ex);
             LogEvent($"OnStart: {ex}");
             _issueReporter.CaptureError(ex);
-        }
-    }
-
-    protected override void OnCustomCommand(int command)
-    {
-        if (command == SERVICE_CONTROL_MAINTENANCE_SHUTDOWN)
-        {
-            HandleMaintenanceShutdownCommand();
-            return;
-        }
-
-        base.OnCustomCommand(command);
-    }
-
-    internal void HandleMaintenanceShutdownCommand()
-    {
-        _logger.Info<AppServiceStopLog>("Received maintenance shutdown custom service control command.");
-        try
-        {
-            using CancellationTokenSource cts = new(TimeSpan.FromSeconds(15));
-            MaintenanceShutdownResult result = _vpnConnectionStateMachine
-                .PrepareMaintenanceShutdownAsync("service-control", cts.Token)
-                .GetAwaiter()
-                .GetResult();
-            _maintenanceShutdownCoordinator.MarkMaintenanceShutdownRequested();
-            _logger.Info<AppServiceStopLog>(
-                $"Maintenance shutdown command completed (Active: {result.WasConnectionActive}, Armed: {result.WasKillSwitchArmed}, Mode: {result.KillSwitchMode}, Verified: {result.IsPersistentProtectionVerified}).");
-        }
-        catch (Exception ex)
-        {
-            _logger.Error<AppServiceStopFailedLog>("Maintenance shutdown custom command failed.", ex);
         }
     }
 
@@ -255,7 +224,9 @@ internal partial class VpnService : ServiceBase
         if (powerStatus == PowerBroadcastStatus.ResumeSuspend && _vpnConnectionStateMachine.IsConnected)
         {
             _logger.Info<ConnectionLog>("Resetting connection due to resume from sleep.");
-            _vpnConnectionStateMachine.Reconnect();
+            using IDisposable? operation = _maintenanceShutdownCoordinator.TryBeginOperation();
+            if (operation is not null)
+                _vpnConnectionStateMachine.Reconnect();
         }
 
         return true;

@@ -100,6 +100,77 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
+    public void ServiceMaintenancePipe_OnlyLocalAdministratorsAndSystemAreGrantedAccess()
+    {
+        var security = MaintenanceServicePipe.CreateSecurity();
+        security.AreAccessRulesProtected.Should().BeTrue();
+        var rules = security.GetAccessRules(true, true, typeof(System.Security.Principal.SecurityIdentifier));
+        int allowed = 0;
+        foreach (System.IO.Pipes.PipeAccessRule rule in rules)
+        {
+            var sid = (System.Security.Principal.SecurityIdentifier)rule.IdentityReference;
+            if (rule.AccessControlType == System.Security.AccessControl.AccessControlType.Allow)
+            {
+                (sid.IsWellKnown(System.Security.Principal.WellKnownSidType.BuiltinAdministratorsSid) ||
+                    sid.IsWellKnown(System.Security.Principal.WellKnownSidType.LocalSystemSid)).Should().BeTrue();
+                allowed++;
+            }
+        }
+        allowed.Should().Be(2);
+    }
+
+    [TestMethod]
+    public async Task ServiceMaintenanceGate_ExcludesConcurrentOperationsAndReleasesOnCancel()
+    {
+        MaintenanceShutdownCoordinator coordinator = new();
+        MaintenanceShutdownResult result = new(true, true, KillSwitchMode.Soft, true,
+            VpnProtocol.WireGuardUdp, "", "");
+        using (IDisposable operation = coordinator.TryBeginOperation()!)
+        {
+            operation.Should().NotBeNull();
+            Func<Task> blocked = async () => await coordinator.PrepareAsync(_ => Task.FromResult(result), default);
+            await blocked.Should().ThrowAsync<InvalidOperationException>();
+        }
+
+        TaskCompletionSource<MaintenanceShutdownResult> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<MaintenanceShutdownResult> preparation = coordinator.PrepareAsync(_ => pending.Task, default);
+        coordinator.TryBeginOperation().Should().BeNull();
+        Func<Task> duplicate = async () => await coordinator.PrepareAsync(_ => Task.FromResult(result), default);
+        await duplicate.Should().ThrowAsync<InvalidOperationException>();
+        pending.SetResult(result);
+        await preparation;
+        coordinator.IsMaintenanceShutdownRequested.Should().BeTrue();
+        coordinator.TryBeginOperation().Should().BeNull();
+
+        coordinator.CancelMaintenance();
+        coordinator.IsMaintenanceShutdownRequested.Should().BeFalse();
+        using IDisposable? recovered = coordinator.TryBeginOperation();
+        recovered.Should().NotBeNull();
+    }
+
+    [TestMethod]
+    public async Task ServiceMaintenanceGate_FailedOrCancelledPreparationReleasesReservation()
+    {
+        MaintenanceShutdownCoordinator coordinator = new();
+        Func<Task> failure = async () => await coordinator.PrepareAsync(
+            _ => Task.FromException<MaintenanceShutdownResult>(new IOException("fixture failure")), default);
+        await failure.Should().ThrowAsync<IOException>();
+
+        Task<MaintenanceShutdownResult> preparation = coordinator.PrepareAsync(async token =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException();
+        }, default);
+        coordinator.TryBeginOperation().Should().BeNull();
+        coordinator.CancelMaintenance();
+        Func<Task> cancelled = async () => await preparation;
+        await cancelled.Should().ThrowAsync<OperationCanceledException>();
+        coordinator.IsMaintenanceShutdownRequested.Should().BeFalse();
+        using IDisposable? recovered = coordinator.TryBeginOperation();
+        recovered.Should().NotBeNull();
+    }
+
+    [TestMethod]
     public void StandardKillSwitch_ArmsPersistentlyOnConnecting_BeforeTunnelEstablishes()
     {
         ApplyMode(KillSwitchModeIpcEntity.Soft);

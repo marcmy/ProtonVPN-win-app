@@ -253,18 +253,23 @@ internal static class SelfTests
         Check(!disarmedPrep.ShouldAbort && !disarmedPrep.IsPersistentProtectionVerified && !disarmedPrep.TunnelWasTornDownForMaintenance,
             "Disarmed Standard KS maintenance preparation should proceed without falsely claiming protection.");
 
-        // Coordinator: rejected/spoofed pipe (PipeAvailable=false) falls through to SCM control 128 and verifies live WFP
+        // Coordinator: unavailable client pipe falls through to the authenticated service endpoint.
         var spoofFallbackCoordinator = new MaintenanceCoordinator(
             new FakeMaintenanceTransport(
                 sessions: [1],
-                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "Rejected maintenance pipe"),
+                handshake: new MaintenanceHandshakeResult(false, false, false, false, "", false, "Client pipe unavailable"),
                 controlOutcome: ServiceControlOutcome.Succeeded),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
         MaintenancePreparationResult spoofFallbackPrep = spoofFallbackCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
         Check(!spoofFallbackPrep.ShouldAbort && !spoofFallbackPrep.UsedClientPipe && spoofFallbackPrep.UsedServiceControl && spoofFallbackPrep.IsPersistentProtectionVerified,
-            "Rejected/spoofed pipe must fall through to SCM control 128.");
+            "Unavailable client pipe must fall through to the service endpoint.");
+        var spoofedEndpoint = new MaintenanceCoordinator(
+            new FakeMaintenanceTransport([1], new(true, false, false, false, "", false, "Unexpected server identity"),
+                ServiceControlOutcome.Succeeded), new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
+        Check(spoofedEndpoint.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]).ShouldAbort,
+            "Rejected endpoint identity must abort rather than fall back.");
 
-        // A successful SCM control only proves delivery, not successful protection or an Off/disarmed preference.
+        // Even a successful service acknowledgement requires independent WFP verification.
         foreach (var probe in new[] { WfpVerifier.EvaluateFilters([]),
             WfpVerifier.EvaluateFilters([]) with { QuerySucceeded = false } })
         {
@@ -299,8 +304,8 @@ internal static class SelfTests
                 controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters([])));
         MaintenancePreparationResult legacyUnprotectedPrep = legacyUnprotectedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
-        Check(!legacyUnprotectedPrep.ShouldAbort && legacyUnprotectedPrep.IsLegacyInstallation && !legacyUnprotectedPrep.IsPersistentProtectionVerified,
-            "Legacy upgrade without WFP filters must be flagged legacy and unverified.");
+        Check(legacyUnprotectedPrep.ShouldAbort && legacyUnprotectedPrep.IsLegacyInstallation && !legacyUnprotectedPrep.IsPersistentProtectionVerified,
+            "Unavailable maintenance protocol without verified persistent filters must abort.");
 
         // Coordinator: legacy client/service with live Advanced WFP filters -> truthfully verifies existing persistent filters
         var legacyAdvancedCoordinator = new MaintenanceCoordinator(
@@ -310,8 +315,8 @@ internal static class SelfTests
                 controlOutcome: ServiceControlOutcome.UnsupportedByLegacyService),
             new FakeWfpVerifier(WfpVerifier.EvaluateFilters(fullBlock)));
         MaintenancePreparationResult legacyAdvancedPrep = legacyAdvancedCoordinator.PrepareBeforeStop(@"C:\Fixture\v5.1.10", [VpnServices.Main]);
-        Check(!legacyAdvancedPrep.ShouldAbort && legacyAdvancedPrep.IsLegacyInstallation && legacyAdvancedPrep.IsPersistentProtectionVerified,
-            "Legacy upgrade with live persistent WFP filters should truthfully verify them.");
+        Check(legacyAdvancedPrep.ShouldAbort && legacyAdvancedPrep.IsLegacyInstallation && !legacyAdvancedPrep.IsPersistentProtectionVerified,
+            "Missing maintenance endpoint cannot establish a safe live upgrade even with persistent filters.");
     }
 
     private sealed class FakeWfpVerifier(WfpVerificationResult result) : IWfpVerifier

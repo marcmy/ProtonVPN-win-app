@@ -20,9 +20,10 @@ internal sealed class VpnServices : IDisposable
     private readonly ScHandle manager;
     private readonly List<Service> services = [];
     public const string Main = "ProtonVPN Service", WireGuard = "ProtonVPN WireGuard";
-    public const uint MaintenanceShutdownControlCode = 128;
+    private readonly string versionRoot;
     public VpnServices(string versionDirectory)
     {
+        versionRoot = versionDirectory;
         manager = OpenSCManagerW(null, null, 1);
         if (manager.IsInvalid) throw Error("Open service manager");
         try
@@ -35,7 +36,7 @@ internal sealed class VpnServices : IDisposable
 
     private void Add(string name, string expected, bool optional)
     {
-        var handle = OpenServiceW(manager, name, 0x0001 | 0x0004 | 0x0010 | 0x0020 | 0x0100);
+        var handle = OpenServiceW(manager, name, 0x0001 | 0x0004 | 0x0010 | 0x0020);
         if (handle.IsInvalid)
         {
             int error = Marshal.GetLastWin32Error();
@@ -113,30 +114,24 @@ internal sealed class VpnServices : IDisposable
 
     public ServiceControlOutcome SendMaintenanceShutdownControl()
     {
-        Service? mainService = services.FirstOrDefault(s => s.Name.Equals(Main, StringComparison.OrdinalIgnoreCase));
-        if (mainService is null)
-        {
-            return ServiceControlOutcome.ServiceNotRunning;
-        }
-
-        if (Stable(mainService) != 4)
-        {
-            return ServiceControlOutcome.ServiceNotRunning;
-        }
-
-        if (ControlService(mainService.Handle, MaintenanceShutdownControlCode, out _))
-        {
-            return ServiceControlOutcome.Succeeded;
-        }
-
-        int error = Marshal.GetLastWin32Error();
-        return error switch
-        {
-            1052 => ServiceControlOutcome.UnsupportedByLegacyService, // ERROR_INVALID_SERVICE_CONTROL
-            1062 => ServiceControlOutcome.ServiceNotRunning, // ERROR_SERVICE_NOT_ACTIVE
-            _ => ServiceControlOutcome.Failed,
-        };
+        if (!Running().Contains(Main)) return ServiceControlOutcome.ServiceNotRunning;
+        MaintenanceHandshakeResult result = RequestServiceMaintenance("prepare-maintenance-shutdown");
+        if (!result.PipeAvailable) return ServiceControlOutcome.UnsupportedByLegacyService;
+        return result.Accepted && result.IsPersistentProtectionVerified
+            ? ServiceControlOutcome.Succeeded : ServiceControlOutcome.Failed;
     }
+
+    public void CancelMaintenanceReservation()
+    {
+        if (!Running().Contains(Main)) return;
+        MaintenanceHandshakeResult result = RequestServiceMaintenance("cancel-maintenance");
+        if (!result.PipeAvailable || !result.Accepted)
+            throw new IOException("Unable to cancel the VPN service maintenance reservation. " + result.Error);
+    }
+
+    private MaintenanceHandshakeResult RequestServiceMaintenance(string command) =>
+        WindowsMaintenanceTransport.RequestPipe("ProtonVPN-Maintenance-Service-v2",
+            Path.Combine(versionRoot, "ProtonVPNService.exe"), 0, command, "fastpatch");
 
     public void Stop()
     {
