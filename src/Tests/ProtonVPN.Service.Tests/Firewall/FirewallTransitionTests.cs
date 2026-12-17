@@ -120,6 +120,29 @@ public class FirewallTransitionTests
     }
 
     [TestMethod]
+    public void PersistentProtection_ReapplyRestoresMissingBlockRulesWithoutDeletingSurvivors()
+    {
+        Service.Firewall.Firewall firewall = CreateFirewall();
+        FirewallParams Desired() => new() { Persistent = true, DnsBlockMode = DnsBlockMode.Nrpt };
+        firewall.EnableLeakProtection(Desired());
+        foreach (Layer layer in new[] { Layer.AppAuthConnectV4, Layer.AppAuthConnectV6, Layer.AppAuthRecvAcceptV6 })
+        {
+            foreach (string kind in new[] { "Layer", "RemoteUdpPort", "RemoteTcpPort" })
+            {
+                Guid missing = _ipFilter.Permanent.ActiveFilters.Single(f => f.Layer == layer && f.Kind == kind &&
+                    (kind == "Layer" ? f.Action == Action.SoftBlock : f.Action == Action.HardBlock && f.Port == 53)).Guid;
+                _ipFilter.Permanent.DestroyFilter(missing);
+                firewall.VerifyPersistentLeakProtectionActive().Should().BeFalse();
+                List<Guid> survivors = _ipFilter.Permanent.GetFilters();
+                firewall.EnableLeakProtection(Desired());
+                firewall.VerifyPersistentLeakProtectionActive().Should().BeTrue();
+                _ipFilter.Permanent.GetFilters().Should().Contain(survivors);
+                _ipFilter.Permanent.GetFilterCount().Should().Be((uint)survivors.Count + 1);
+            }
+        }
+    }
+
+    [TestMethod]
     public void SessionTypeTransition_DynamicToPermanentAndBack_HasZeroLeakWindowAtEveryIntermediateStep()
     {
         Service.Firewall.Firewall firewall = CreateFirewall();

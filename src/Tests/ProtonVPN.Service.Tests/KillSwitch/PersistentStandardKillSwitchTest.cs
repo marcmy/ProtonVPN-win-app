@@ -117,6 +117,25 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
+    public void StandardKillSwitch_FailedInitialFilterInstall_PreservesArmedIntentForRestart()
+    {
+        ApplyMode(KillSwitchModeIpcEntity.Soft);
+        Service.KillSwitch.KillSwitch killSwitch = CreateKillSwitch();
+        killSwitch.Start();
+        _ipFilter.Permanent.FailOnCreateCallNumber = 4;
+        killSwitch.OnVpnConnecting(new VpnState(VpnStatus.Connecting, VpnError.None, "", "198.51.100.10", 51820, VpnProtocol.WireGuardUdp));
+        _firewall.VerifyPersistentLeakProtectionActive().Should().BeFalse();
+        killSwitch.IsStandardKillSwitchArmed.Should().BeTrue();
+        _stateStorage.Load().Should().Be(StandardKillSwitchState.Armed);
+
+        _ipFilter.Permanent.FailOnCreateCallNumber = null;
+        Service.Firewall.Firewall restartedFirewall = CreateRealFirewall(_ipFilter);
+        restartedFirewall.Start();
+        new Service.KillSwitch.KillSwitch(restartedFirewall, _serviceSettings, _networkInterfaceProvider, _stateStorage, _logger).Start();
+        restartedFirewall.VerifyPersistentLeakProtectionActive().Should().BeTrue();
+    }
+
+    [TestMethod]
     public void StandardKillSwitch_UserRequestedDisconnect_ReleasesProtectionAndPersistsDisarmed()
     {
         ApplyMode(KillSwitchModeIpcEntity.Soft);

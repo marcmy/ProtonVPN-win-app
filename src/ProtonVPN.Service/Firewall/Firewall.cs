@@ -55,6 +55,8 @@ internal class Firewall : IFirewall, IStartable
 
     private const int DNS_UDP_PORT = 53;
     private const int DHCP_UDP_PORT = 67;
+    private static readonly Layer[] _requiredBlockLayers =
+        [Layer.AppAuthConnectV4, Layer.AppAuthConnectV6, Layer.AppAuthRecvAcceptV6];
 
     public Firewall(
         ILogger logger,
@@ -92,9 +94,8 @@ internal class Firewall : IFirewall, IStartable
             {
                 HashSet<Guid> live = _ipFilter.PermanentSublayer.GetFilters().ToHashSet();
                 return !_lastParams.PermanentStateAfterReboot &&
-                    HasLiveFullBlock(Layer.AppAuthConnectV4, live) &&
-                    HasLiveFullBlock(Layer.AppAuthConnectV6, live) &&
-                    HasLiveFullBlock(Layer.AppAuthRecvAcceptV6, live);
+                    _requiredBlockLayers.All(layer => HasLiveFullBlock(layer, live) &&
+                        HasLiveDnsBlock(layer, true, live) && HasLiveDnsBlock(layer, false, live));
             }
             catch (NetworkFilterException ex)
             {
@@ -106,6 +107,34 @@ internal class Firewall : IFirewall, IStartable
 
     private bool HasLiveFullBlock(Layer layer, HashSet<Guid> live) =>
         _firewallItems.Any(item => item.FullBlockLayer == layer && live.Contains(item.Guid));
+
+    private bool HasLiveDnsBlock(Layer layer, bool udp, HashSet<Guid> live) =>
+        _firewallItems.Any(item => item.DnsBlockLayer == layer && item.DnsBlockIsUdp == udp && live.Contains(item.Guid));
+
+    // A WFP reset or partial external removal may leave the desired parameters unchanged.
+    // Reinstall missing block rules before modifying any existing permits. Never remove
+    // surviving protection as part of repairing a missing rule.
+    private void RepairPersistentBlockFilters(FirewallParams firewallParams)
+    {
+        HashSet<Guid> live = _ipFilter.PermanentSublayer.GetFilters().ToHashSet();
+        foreach (Layer layer in _requiredBlockLayers)
+        {
+            if (!firewallParams.DnsLeakOnly && !_lastParams.DnsLeakOnly && !HasLiveFullBlock(layer, live))
+            {
+                _logger.Warn<FirewallLog>($"Restoring missing persistent full-layer block on {layer}.");
+                CreateFullBlock(layer, 1, firewallParams);
+            }
+
+            foreach (bool udp in new[] { true, false })
+            {
+                if (!HasLiveDnsBlock(layer, udp, live))
+                {
+                    _logger.Warn<FirewallLog>($"Restoring missing persistent DNS block on {layer}.");
+                    CreateDnsPortBlock(layer, udp, 3, firewallParams);
+                }
+            }
+        }
+    }
 
     public uint GetPermanentFilterCount()
     {
@@ -306,6 +335,11 @@ internal class Firewall : IFirewall, IStartable
 
         try
         {
+            if (firewallParams.Persistent)
+            {
+                RepairPersistentBlockFilters(firewallParams);
+            }
+
             if (!firewallParams.AddInterfaceFilters)
             {
                 List<Guid> previousInterfaceGuids = GetFirewallGuidsByTypes(FirewallItemType.PermitInterfaceFilter);
@@ -639,55 +673,24 @@ internal class Firewall : IFirewall, IStartable
         });
     }
 
+    private void CreateDnsPortBlock(Layer layer, bool udp, uint weight, FirewallParams firewallParams)
+    {
+        IFirewallSublayer sublayer = _ipFilter.GetSublayer(firewallParams.SessionType);
+        Guid guid = udp
+            ? sublayer.CreateRemoteUdpPortFilter(new DisplayData("ProtonVPN DNS filter", "Block UDP 53 port"),
+                Action.HardBlock, layer, weight, DNS_UDP_PORT, firewallParams.Persistent)
+            : sublayer.CreateRemoteTcpPortFilter(new DisplayData("ProtonVPN block DNS", "Block TCP 53 port"),
+                Action.HardBlock, layer, weight, DNS_UDP_PORT, firewallParams.Persistent);
+        _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid,
+            dnsBlockLayer: layer, dnsBlockIsUdp: udp));
+    }
+
     private void BlockDns(uint weight, FirewallParams firewallParams)
     {
-        _ipLayer.ApplyToIpv4(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateRemoteUdpPortFilter(new DisplayData(
-                    "ProtonVPN DNS filter", "Block UDP 53 port"),
-                Action.HardBlock,
-                layer,
-                weight,
-                DNS_UDP_PORT,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
-        });
-
-        _ipLayer.ApplyToIpv4(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateRemoteTcpPortFilter(new DisplayData(
-                    "ProtonVPN block DNS", "Block TCP 53 port"),
-                Action.HardBlock,
-                layer,
-                weight,
-                DNS_UDP_PORT,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
-        });
-
-        _ipLayer.ApplyToIpv6(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateRemoteTcpPortFilter(new DisplayData(
-                    "ProtonVPN block DNS", "Block TCP 53 port"),
-                Action.HardBlock,
-                layer,
-                weight,
-                DNS_UDP_PORT,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
-        });
-
-        _ipLayer.ApplyToIpv6(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateRemoteUdpPortFilter(new DisplayData(
-                    "ProtonVPN block DNS", "Block UDP 53 port"),
-                Action.HardBlock,
-                layer,
-                weight,
-                DNS_UDP_PORT,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid));
-        });
+        _ipLayer.ApplyToIpv4(layer => CreateDnsPortBlock(layer, true, weight, firewallParams));
+        _ipLayer.ApplyToIpv4(layer => CreateDnsPortBlock(layer, false, weight, firewallParams));
+        _ipLayer.ApplyToIpv6(layer => CreateDnsPortBlock(layer, false, weight, firewallParams));
+        _ipLayer.ApplyToIpv6(layer => CreateDnsPortBlock(layer, true, weight, firewallParams));
     }
 
     private void CreateDnsBlock(FirewallParams firewallParams)
@@ -922,32 +925,24 @@ internal class Firewall : IFirewall, IStartable
         }
     }
 
+    private void CreateFullBlock(Layer layer, uint weight, FirewallParams firewallParams)
+    {
+        bool ipv4 = layer == Layer.AppAuthConnectV4;
+        string family = ipv4 ? "IPv4" : "IPv6";
+        Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateLayerFilter(
+            new DisplayData($"ProtonVPN block {family}", $"Block all {family} traffic"),
+            Action.SoftBlock, layer, weight, firewallParams.Persistent);
+        _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid, layer));
+    }
+
     private void BlockAllIpv4Network(uint weight, FirewallParams firewallParams)
     {
-        _ipLayer.ApplyToIpv4(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateLayerFilter(
-                new DisplayData("ProtonVPN block IPv4", "Block all IPv4 traffic"),
-                Action.SoftBlock,
-                layer,
-                weight,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid, layer));
-        });
+        _ipLayer.ApplyToIpv4(layer => CreateFullBlock(layer, weight, firewallParams));
     }
 
     private void BlockAllIpv6Network(uint weight, FirewallParams firewallParams)
     {
-        _ipLayer.ApplyToIpv6(layer =>
-        {
-            Guid guid = _ipFilter.GetSublayer(firewallParams.SessionType).CreateLayerFilter(
-                new DisplayData("ProtonVPN block IPv6", "Block all IPv6 traffic"),
-                Action.SoftBlock,
-                layer,
-                weight,
-                firewallParams.Persistent);
-            _firewallItems.Add(new FirewallItem(FirewallItemType.VariableFilter, guid, layer));
-        });
+        _ipLayer.ApplyToIpv6(layer => CreateFullBlock(layer, weight, firewallParams));
     }
 
     private void PermitIpv4Loopback(uint weight, FirewallParams firewallParams)

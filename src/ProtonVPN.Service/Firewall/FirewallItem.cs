@@ -24,16 +24,21 @@ namespace ProtonVPN.Service.Firewall
 {
     internal class FirewallItem
     {
-        public FirewallItem(FirewallItemType itemType, Guid guid, Layer? fullBlockLayer = null)
+        public FirewallItem(FirewallItemType itemType, Guid guid, Layer? fullBlockLayer = null,
+            Layer? dnsBlockLayer = null, bool dnsBlockIsUdp = false)
         {
             ItemType = itemType;
             Guid = guid;
             FullBlockLayer = fullBlockLayer;
+            DnsBlockLayer = dnsBlockLayer;
+            DnsBlockIsUdp = dnsBlockIsUdp;
         }
 
         public FirewallItemType ItemType { get; }
 
         public Guid Guid { get; }
         public Layer? FullBlockLayer { get; }
+        public Layer? DnsBlockLayer { get; }
+        public bool DnsBlockIsUdp { get; }
     }
 }

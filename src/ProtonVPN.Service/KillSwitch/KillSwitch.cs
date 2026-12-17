@@ -421,9 +421,9 @@ public class KillSwitch : IKillSwitch, IServiceSettingsAware, IStartable
             ForceRecreateDnsBlock = hasVpnProtocolChanged,
         };
 
-        _firewall.EnableLeakProtection(firewallParams);
-
-        if (_serviceSettings.KillSwitchMode == KillSwitchMode.Soft && persistent && _firewall.LeakProtectionEnabled)
+        // Persist the intent before attempting WFP installation. A failed or interrupted
+        // installation must not erase the obligation to restore protection on startup.
+        if (_serviceSettings.KillSwitchMode == KillSwitchMode.Soft && persistent)
         {
             bool shouldPersist;
             lock (_stateLock)
@@ -437,6 +437,8 @@ public class KillSwitch : IKillSwitch, IServiceSettingsAware, IStartable
                 PersistStandardState(StandardKillSwitchState.Armed);
             }
         }
+
+        _firewall.EnableLeakProtection(firewallParams);
     }
 
     private bool? UpdatedLeakProtectionStatus(VpnState state)
