@@ -519,6 +519,52 @@ public class PersistentStandardKillSwitchTest
     }
 
     [TestMethod]
+    public async Task ServiceStop_AfterUserDisconnect_DoesNotRearmStandardKillSwitch()
+    {
+        ApplyMode(KillSwitchModeIpcEntity.Soft);
+        Service.KillSwitch.KillSwitch killSwitch = CreateKillSwitch();
+        killSwitch.Start();
+        killSwitch.OnVpnConnected(new VpnState(VpnStatus.Connected, VpnError.None,
+            "10.2.0.2", "198.51.100.10", 51820, VpnProtocol.WireGuardUdp));
+        killSwitch.IsStandardKillSwitchArmed.Should().BeTrue();
+
+        IPortMappingProtocolClient pmp = Substitute.For<IPortMappingProtocolClient>();
+        VpnStateSideEffects sideEffects = new(_logger, killSwitch, Substitute.For<ISplitTunnel>(),
+            Substitute.For<IIPv6Manager>(), pmp, CreateRouteShim(pmp), _serviceSettings);
+
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
+        tunnelOrchestrator.DisconnectAsync().Returns(_ =>
+        {
+            entered.TrySetResult();
+            return release.Task;
+        });
+
+        VpnConnectionStateMachine sm = new(_logger, Substitute.For<ILocalAgent>(),
+            Substitute.For<ILocalAgentTlsCredentialsCache>(), Substitute.For<ILocalAgentEventReceiver>(),
+            Substitute.For<IVpnEndpointCandidates>(), Substitute.For<IConnectionProbe>(), tunnelOrchestrator, sideEffects);
+
+        sm.Disconnect(VpnError.None, DisconnectionIntent.UserRequested);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Task stopping = sm.DisconnectAsync(DisconnectionIntent.Unexpected);
+            stopping.IsCompleted.Should().BeFalse("service stop must wait for pending tunnel teardown");
+            release.TrySetResult();
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            killSwitch.IsStandardKillSwitchArmed.Should().BeFalse();
+            _stateStorage.Load().Should().Be(StandardKillSwitchState.Disarmed);
+            _ipFilter.Permanent.GetFilterCount().Should().Be(0);
+            _firewall.LeakProtectionEnabled.Should().BeFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    [TestMethod]
     public async Task SystemShutdown_DisconnectAsyncUnexpected_UpgradesSplitTunnelPermitBeforeTunnelStopsAndRetainsProtection()
     {
         MainSettingsIpcEntity permitSettings = CreateSettings(KillSwitchModeIpcEntity.Soft, SplitTunnelModeIpcEntity.Permit);

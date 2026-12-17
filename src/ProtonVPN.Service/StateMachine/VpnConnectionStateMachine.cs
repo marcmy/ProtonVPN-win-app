@@ -62,6 +62,8 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     private CancellationTokenSource _localAgentChannelsCts = new();
 
     private Task? _disconnectTask;
+    private readonly object _shutdownLock = new();
+    private Task? _shutdownTask;
     private bool _connectionCredentialsMonitorStarted;
     private long _connectionCredentialsSubscribedVersion;
     private bool _hasPortForwardingError;
@@ -178,23 +180,22 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     // This method should only be used by the service shutdown logic
     // to synchronously wait for the tunnel to disconnect before allowing the process to exit.
     // It will not modify state in the state machine, therefore SubscribeToStateChanged callbacks will not be triggered.
-    public async Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected)
+    public Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected)
     {
-        VpnState currentState = await MapStateAsync(MachineState);
-        _vpnStateSideEffects.PrepareForShutdown(currentState, intent);
+        lock (_shutdownLock)
+        {
+            if (_shutdownTask is not null)
+                return _shutdownTask;
 
-        _messagesCts.Cancel();
-
-        CancelSession();
-        _lastDisconnectionIntent = intent;
-
-        _localAgent.CloseTlsChannel();
-        await _tunnelOrchestrator.DisconnectAsync();
-
-        State machineState = State.Disconnected;
-        VpnState vpnState = await MapStateAsync(machineState);
-
-        await _vpnStateSideEffects.ApplyAsync(vpnState, machineState);
+            // Interrupt a potentially slow active connection, but let already queued
+            // disconnect requests finish in order before stopping the supervisor.
+            CancelSession();
+            TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _shutdownTask = completion.Task;
+            if (!_messageQueue.Writer.TryWrite(new ServiceShutdownMessage(intent, completion)))
+                completion.TrySetException(new InvalidOperationException("Unable to queue service shutdown."));
+            return _shutdownTask;
+        }
     }
 
     public async Task<MaintenanceShutdownResult> PrepareMaintenanceShutdownAsync(
