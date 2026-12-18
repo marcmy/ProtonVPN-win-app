@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -40,6 +40,7 @@ using ProtonVPN.Client.Logic.Servers.Contracts;
 using ProtonVPN.Client.Logic.Servers.Contracts.Models;
 using ProtonVPN.Client.Logic.Services.Contracts;
 using ProtonVPN.Client.Settings.Contracts;
+using ProtonVPN.Client.Settings.Contracts.Messages;
 using ProtonVPN.Common.Core.Extensions;
 using ProtonVPN.Common.Legacy.Abstract;
 using ProtonVPN.Crypto.Contracts;
@@ -62,7 +63,8 @@ namespace ProtonVPN.Client.Logic.Connection;
 public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector,
     IEventMessageReceiver<ConnectionDetailsIpcEntity>,
     IEventMessageReceiver<ConnectionCertificateUpdatedMessage>,
-    IEventMessageReceiver<GuestHoleStatusChangedMessage>
+    IEventMessageReceiver<GuestHoleStatusChangedMessage>,
+    IEventMessageReceiver<SettingChangedMessage>
 {
     private readonly TimeSpan _reconnectInterval = TimeSpan.FromMinutes(1);
 
@@ -83,6 +85,18 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
     private readonly IConnectionKeyManager _connectionKeyManager;
     private readonly IServersUpdater _serversUpdater;
     private readonly IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
+    private readonly IInterruptedConnectionStorage? _interruptedConnectionStorage;
+    private readonly object _interruptedConnectionLock = new();
+    private bool _suppressInterruptedConnection;
+    private string? _lastInterruptedConnectionFingerprint;
+    private InterruptedConnectionAttempt? _pendingInterruptedConnection;
+    private readonly SemaphoreSlim _connectionDispatch = new(1, 1);
+
+    private sealed class InterruptedConnectionAttempt(IConnectionIntent intent)
+    {
+        public IConnectionIntent Intent { get; } = intent;
+        public Guid RequestId { get; set; }
+    }
 
     private DateTime _minReconnectionDateUtc = DateTime.MinValue;
 
@@ -133,7 +147,8 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         IConnectionStatisticalEventsManager statisticalEventManager,
         IConnectionKeyManager connectionKeyManager,
         IServersUpdater serversUpdater,
-        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null)
+        IMaintenanceReconnectStorage? maintenanceReconnectStorage = null,
+        IInterruptedConnectionStorage? interruptedConnectionStorage = null)
     {
         _logger = logger;
         _settings = settings;
@@ -152,6 +167,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         _connectionKeyManager = connectionKeyManager;
         _serversUpdater = serversUpdater;
         _maintenanceReconnectStorage = maintenanceReconnectStorage;
+        _interruptedConnectionStorage = interruptedConnectionStorage;
     }
 
     // Keep ordinary operations' existing concurrency semantics, but do not allow
@@ -233,7 +249,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         connectionIntent ??= _settings.VpnPlan.IsPaid ? ConnectionIntent.Default : ConnectionIntent.FreeDefault;
         connectionIntent = ChangeConnectionIntent(connectionIntent, CreateNewIntentIfUserPlanIsFree);
 
-        CurrentConnectionIntent = connectionIntent;
+        InterruptedConnectionAttempt attempt = BeginInterruptedConnectionAttempt(connectionIntent);
 
         _logger.Info<ConnectTriggerLog>($"[CONNECTION_PROCESS] Connection attempt to: {connectionIntent}. Triggered by {connectionTrigger}.", stackTraceDepth: 2);
 
@@ -243,7 +259,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
             ? await _connectionRequestCreator.CreateAsync(connectionIntent)
             : await _connectionRequestCreator.CreateAsync(connectionIntent, reconnectPreference);
 
-        await SendRequestIfValidAsync(request);
+        await SendRequestIfValidAsync(request, attempt);
     }
 
     public async Task ConnectToGuestHoleAsync()
@@ -310,22 +326,45 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         return new ConnectionIntent(locationIntent, featureIntent);
     }
 
-    private async Task<bool> SendRequestIfValidAsync(ConnectionRequestIpcEntity request)
+    private async Task<bool> SendRequestIfValidAsync(ConnectionRequestIpcEntity request, InterruptedConnectionAttempt attempt)
     {
-        VpnError error = request.GetVpnError();
-        if (error == VpnError.None)
+        await _connectionDispatch.WaitAsync();
+        try
         {
-            await _vpnServiceCaller.ConnectAsync(request);
-            return true;
+            VpnError error = request.GetVpnError();
+            Task dispatch;
+            lock (_interruptedConnectionLock)
+            {
+                // A more recent connect/reconnect/disconnect supersedes work that was still being prepared.
+                if (!ReferenceEquals(_pendingInterruptedConnection, attempt) ||
+                    !ReferenceEquals(CurrentConnectionIntent, attempt.Intent) || _suppressInterruptedConnection)
+                    return false;
+
+                if (error == VpnError.None)
+                {
+                    if (request.RetryId == Guid.Empty)
+                        request.RetryId = Guid.NewGuid();
+                    attempt.RequestId = request.RetryId;
+                    dispatch = _vpnServiceCaller.ConnectAsync(request);
+                }
+                else
+                {
+                    _logger.Error<ConnectionErrorLog>($"Failed to connect due to '{error}' error detected.");
+                    _statisticalEventManager.SetDisconnectionAttempt(VpnTriggerDimension.Auto, ConnectionStatus);
+                    CurrentConnectionIntent = null;
+                    _pendingInterruptedConnection = null;
+                    dispatch = _vpnServiceCaller.DisconnectAsync(_disconnectionRequestCreator.Create(error, DisconnectionIntent.Unexpected));
+                }
+            }
+
+            await dispatch;
+            if (error != VpnError.None)
+                _eventMessageSender.Send(new ConnectionErrorMessage { VpnError = error });
+            return error == VpnError.None;
         }
-        else
+        finally
         {
-            _logger.Error<ConnectionErrorLog>($"Failed to connect due to '{error}' error detected.");
-
-            await DisconnectAsync(VpnTriggerDimension.Auto, DisconnectionIntent.Unexpected, error);
-
-            _eventMessageSender.Send(new ConnectionErrorMessage { VpnError = error });
-            return false;
+            _connectionDispatch.Release();
         }
     }
 
@@ -368,7 +407,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
         connectionIntent = ChangeConnectionIntent(connectionIntent, CreateNewIntentIfUserPlanIsFree);
 
-        CurrentConnectionIntent = connectionIntent;
+        InterruptedConnectionAttempt attempt = BeginInterruptedConnectionAttempt(connectionIntent);
 
         _logger.Info<ConnectTriggerLog>($"[CONNECTION_PROCESS] Reconnection attempt to: {connectionIntent}. Triggered by {reconnectionTrigger}.", stackTraceDepth: 1);
 
@@ -376,7 +415,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
 
         ConnectionRequestIpcEntity request = await _reconnectionRequestCreator.CreateAsync(connectionIntent);
 
-        return await SendRequestIfValidAsync(request);
+        return await SendRequestIfValidAsync(request, attempt);
     }
 
     public Task DisconnectAsync(VpnTriggerDimension disconnectionTrigger)
@@ -396,6 +435,7 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         if (disconnectionIntent == DisconnectionIntent.UserRequested)
         {
             _maintenanceReconnectStorage?.Clear();
+            ForgetInterruptedConnection();
         }
 
         _statisticalEventManager.SetDisconnectionAttempt(disconnectionTrigger, ConnectionStatus);
@@ -404,11 +444,22 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
             $"[CONNECTION_PROCESS] Disconnection attempt (Intent: {disconnectionIntent}, Error: {vpnError}). Triggered by {disconnectionTrigger}.",
             stackTraceDepth: 2);
 
-        CurrentConnectionIntent = null;
+        lock (_interruptedConnectionLock)
+        {
+            CurrentConnectionIntent = null;
+            _pendingInterruptedConnection = null;
+        }
 
         DisconnectionRequestIpcEntity request = _disconnectionRequestCreator.Create(vpnError, disconnectionIntent);
-
-        await _vpnServiceCaller.DisconnectAsync(request);
+        await _connectionDispatch.WaitAsync();
+        try
+        {
+            await _vpnServiceCaller.DisconnectAsync(request);
+        }
+        finally
+        {
+            _connectionDispatch.Release();
+        }
     }
 
     public async Task<MaintenanceShutdownResponseIpcEntity?> PrepareMaintenanceShutdownAsync(
@@ -550,10 +601,85 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
             }
         }
 
+        if (!_isGuestHoleActive && !IsMaintenanceShutdownInProgress)
+        {
+            RememberInterruptedConnection(message);
+        }
+
         if (message.Status != VpnStatusIpcEntity.ActionRequired ||
             message.Error.IsTwoFactorError())
         {
             SetConnectionStatus(message.Status, message.Error, isToForceStatusUpdate);
+        }
+    }
+
+    private InterruptedConnectionAttempt BeginInterruptedConnectionAttempt(IConnectionIntent intent)
+    {
+        lock (_interruptedConnectionLock)
+        {
+            CurrentConnectionIntent = intent;
+            _suppressInterruptedConnection = false;
+            // Do not replace the confirmed record with an intent that is still being prepared.
+            return _pendingInterruptedConnection = new(intent);
+        }
+    }
+
+    public void ForgetInterruptedConnection()
+    {
+        lock (_interruptedConnectionLock)
+        {
+            _suppressInterruptedConnection = true;
+            _pendingInterruptedConnection = null;
+            _lastInterruptedConnectionFingerprint = null;
+            _interruptedConnectionStorage?.Clear();
+        }
+    }
+
+    private void RememberInterruptedConnection(VpnStateIpcEntity message)
+    {
+        lock (_interruptedConnectionLock)
+        {
+            if (_suppressInterruptedConnection || _interruptedConnectionStorage is null)
+                return;
+
+            if (!_settings.IsResumeInterruptedConnectionEnabled ||
+                _pendingInterruptedConnection is not { } attempt ||
+                attempt.RequestId == Guid.Empty || message.ConnectionRequestId != attempt.RequestId ||
+                message.Status != VpnStatusIpcEntity.Connected ||
+                !ReferenceEquals(CurrentConnectionIntent, attempt.Intent) ||
+                CurrentConnectionDetails is not { } details ||
+                !FilterPhysicalServerByVpnState(message, details.Protocol)(details.PhysicalServer))
+                return;
+
+            // Only the service-confirmed request can publish a snapshot. Keep the ID
+            // for subsequent status updates, including service-internal reconnects.
+            IConnectionIntent intent = attempt.Intent;
+
+            try
+            {
+                MaintenanceReconnectState state = new()
+                {
+                    ProfileId = intent is IConnectionProfile profile ? profile.Id : null,
+                    ConnectionIntent = _entityMapper.Map<IConnectionIntent, SerializableConnectionIntent>(intent),
+                    Preference = new ConnectionReconnectPreference
+                    {
+                        PreferredServerId = details.ServerId,
+                        PreferredPhysicalServerId = details.PhysicalServerId,
+                        PreferredEntryIp = details.EntryIpAddress,
+                        PreferredLabel = details.PhysicalServer.Label,
+                        PreferredProtocol = details.Protocol,
+                    },
+                };
+                if (state.ConnectionIntent is null) return;
+                string fingerprint = _settings.UserId + ":" + System.Text.Json.JsonSerializer.Serialize(state);
+                if (fingerprint == _lastInterruptedConnectionFingerprint) return;
+                _interruptedConnectionStorage.Save(state);
+                _lastInterruptedConnectionFingerprint = fingerprint;
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn<ConnectLog>("Could not remember the active connection for interrupted startup recovery.", ex);
+            }
         }
     }
 
@@ -618,6 +744,26 @@ public class ConnectionManager : IInternalConnectionManager, IGuestHoleConnector
         return status == VpnStatusIpcEntity.ActionRequired && error.IsTwoFactorError()
             ? ConnectionStatus.Connecting
             : _entityMapper.Map<VpnStatusIpcEntity, ConnectionStatus>(status);
+    }
+
+    public void Receive(SettingChangedMessage message)
+    {
+        if (message.PropertyName != nameof(ISettings.IsResumeInterruptedConnectionEnabled))
+            return;
+
+        lock (_interruptedConnectionLock)
+        {
+            if (!_settings.IsResumeInterruptedConnectionEnabled)
+            {
+                _lastInterruptedConnectionFingerprint = null;
+                _interruptedConnectionStorage?.Clear();
+            }
+            else if (_cachedMessage is { Status: VpnStatusIpcEntity.Connected } cached && !_isGuestHoleActive &&
+                !IsMaintenanceShutdownInProgress)
+            {
+                RememberInterruptedConnection(cached);
+            }
+        }
     }
 
     public void Receive(ConnectionDetailsIpcEntity message)

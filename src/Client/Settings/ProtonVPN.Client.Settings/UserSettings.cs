@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2025 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -243,6 +243,12 @@ public class UserSettings : GlobalSettings, IUserSettings
     public bool IsAutoConnectEnabled
     {
         get => _userCache.GetValueType<bool>(SettingEncryption.Unencrypted) ?? DefaultSettings.IsAutoConnectEnabled;
+        set => _userCache.SetValueType<bool>(value, SettingEncryption.Unencrypted);
+    }
+
+    public bool IsResumeInterruptedConnectionEnabled
+    {
+        get => _userCache.GetValueType<bool>(SettingEncryption.Unencrypted) ?? false;
         set => _userCache.SetValueType<bool>(value, SettingEncryption.Unencrypted);
     }
 

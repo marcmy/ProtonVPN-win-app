@@ -31,6 +31,27 @@ internal static class Program
             if (args is ["--install"]) return NativeInstaller.Run(worker: false, interactive: false);
             if (args is ["--install-worker"]) return NativeInstaller.Run(worker: true, interactive: false);
             if (args is ["--install-worker-interactive"]) return NativeInstaller.Run(worker: true, interactive: true);
+            if (args is ["--install-worker-relay", var pipeName, var parentPid])
+            {
+                if (!ProtectedPaths.Elevated()) throw new UnauthorizedAccessException("The installer worker requires elevation.");
+                using var relay = ProgressRelay.ConnectOrDiscard(pipeName, parentPid);
+                var oldOut = Console.Out;
+                var oldError = Console.Error;
+                try
+                {
+                    Console.SetOut(relay);
+                    Console.SetError(Console.Out);
+                    try { return NativeInstaller.Run(worker: true); }
+                    catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); return 1; }
+                }
+                finally { Console.SetOut(oldOut); Console.SetError(oldError); }
+            }
+            if (args is ["--self-test-progress-worker", var testPipe, var testPid])
+            {
+                using var relay = ProgressRelay.Connect(testPipe, testPid);
+                relay.WriteLine("FastPatch progress test");
+                return 0;
+            }
             if (args is ["--check-install"])
             {
                 ProtectedPaths.CheckInstall(ProtectedPaths.InstallRoot);
@@ -57,29 +78,21 @@ internal static class Program
             if (args.Length == 0 && !Console.IsInputRedirected &&
                 Assembly.GetExecutingAssembly().GetManifestResourceNames().Contains("FastPatch.payload.zip"))
             {
-                string prompt;
-                using (Stream embedded = Assembly.GetExecutingAssembly().GetManifestResourceStream("FastPatch.payload.zip")!)
-                using (var preview = new Payload(embedded))
+                int result;
+                try { result = NativeInstaller.Run(worker: false, interactive: true); }
+                catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
+                if (!NativeInstaller.ProgressOutputStalled)
                 {
-                    prompt = $"Proton VPN FastPatch for v{preview.Version} ({preview.BuildMode}, {preview.Files.Count} files). Install now? [y/N]";
-                }
-                Console.WriteLine(prompt);
-                if (string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
-                {
-                    int result;
-                    try { result = NativeInstaller.Run(worker: false, interactive: true); }
-                    catch (Exception ex) { Console.Error.WriteLine($"FastPatch: {ex.Message}"); result = 1; }
                     Console.WriteLine("Press Enter to close.");
                     _ = Console.ReadLine();
-                    return result;
                 }
-                return 0;
+                return result;
             }
             if (args.Length == 0 || args is ["--help"])
             {
                 Console.WriteLine("Proton VPN FastPatch (Native AOT)");
                 Console.WriteLine("Commands: --validate [archive.zip], --plan <install-root> [archive.zip], --apply-fixture <fixture-root> [archive.zip], --self-test");
-                Console.WriteLine("Live installation: --install (embedded payload only; protected default install root required).");
+                Console.WriteLine("Live installation: launch the embedded installer directly or use --install (protected default install root required).");
                 Console.WriteLine("Read-only permission check: --check-install; elevated recovery tests: --self-test-protected.");
                 return 0;
             }

@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8" ?>
+<?xml version="1.0" encoding="utf-8" ?>
 <!--
 Copyright (c) 2024 Proton AG
 
@@ -77,6 +77,14 @@ along with ProtonVPN.  If not, see <https://www.gnu.org/licenses/>.
                 <ToggleSwitch IsOn="{x:Bind ViewModel.IsAutoConnectEnabled, Mode=TwoWay}"
                               Style="{StaticResource ToggleSwitchStyle}"
                               AutomationProperties.AutomationId="AutoConnectToggle"/>
+            </toolkit:SettingsCard>
+
+            <toolkit:SettingsCard Description="{x:Bind ViewModel.Localizer.Get('Settings_General_AutoStartup_ResumeInterrupted_Description')}"
+                                  Header="{x:Bind ViewModel.Localizer.Get('Settings_General_AutoStartup_ResumeInterrupted')}"
+                                  Style="{StaticResource DefaultSettingsCardStyle}">
+                <ToggleSwitch IsOn="{x:Bind ViewModel.IsResumeInterruptedConnectionEnabled, Mode=TwoWay}"
+                              Style="{StaticResource ToggleSwitchStyle}"
+                              AutomationProperties.AutomationId="ResumeInterruptedConnectionToggle"/>
             </toolkit:SettingsCard>
 
         </StackPanel>

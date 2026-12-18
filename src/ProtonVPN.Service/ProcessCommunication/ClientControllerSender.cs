@@ -227,11 +227,9 @@ public class ClientControllerSender : IClientController, IClientControllerSender
     {
         bool killSwitchEnabled = _killSwitch.GetExpectedLeakProtectionStatus(state) &&
             _killSwitch.IsLeakProtectionActive(state);
-        if (!killSwitchEnabled)
-        {
-            _vpnState = new VpnState(state.Status, state.Error, state.VpnProtocol, state.DisconnectionIntent);
-        }
 
+        // RepeatState must retain the actual endpoint and connection request ID,
+        // regardless of whether the firewall is currently blocking traffic.
         return new VpnStateIpcEntity
         {
             Status = _entityMapper.Map<VpnStatus, VpnStatusIpcEntity>(state.Status),
@@ -244,6 +242,7 @@ public class ClientControllerSender : IClientController, IClientControllerSender
             Label = state.Label,
             ConnectionCertificatePem = state.ConnectionCertificate?.Pem,
             DisconnectionIntent = _entityMapper.Map<DisconnectionIntent, DisconnectionIntentIpcEntity>(state.DisconnectionIntent),
+            ConnectionRequestId = state.ConnectionRequestId,
         };
     }
 

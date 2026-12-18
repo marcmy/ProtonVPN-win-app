@@ -119,6 +119,9 @@ internal sealed partial class VpnConnectionStateMachine
             case DisconnectRequestMessage disconnectRequestMessage:
                 await ProcessDisconnectRequestAsync(disconnectRequestMessage).ConfigureAwait(false);
                 break;
+            case ServiceShutdownMessage serviceShutdownMessage:
+                await ProcessServiceShutdownAsync(serviceShutdownMessage).ConfigureAwait(false);
+                break;
             case MaintenanceShutdownMessage maintenanceShutdownMessage:
                 await ProcessMaintenanceShutdownRequestAsync(maintenanceShutdownMessage).ConfigureAwait(false);
                 break;
@@ -151,10 +154,14 @@ internal sealed partial class VpnConnectionStateMachine
 
     private async Task ProcessConnectRequestAsync(ConnectRequestMessage message)
     {
-        ResetSessionContext();
+        if (!TryResetSessionContext())
+        {
+            return;
+        }
 
         CancellationToken sessionToken = GetSessionToken();
 
+        _connectionRequestId = message.ConnectionRequestId;
         _servers = message.Servers;
         _vpnConfig = message.Config;
         _credentials = message.Credentials;
@@ -183,6 +190,40 @@ internal sealed partial class VpnConnectionStateMachine
         _ = StartDisconnectingTunnelAsync();
 
         await ProcessTriggerAsync(new TriggerMessage(Trigger.DisconnectRequested, CancellationToken.None)).ConfigureAwait(false);
+    }
+
+    private async Task ProcessServiceShutdownAsync(ServiceShutdownMessage message)
+    {
+        try
+        {
+            // SCM stop must not race pending cleanup or replace an already
+            // accepted explicit disconnect with Unexpected.
+            DisconnectionIntent intent = message.Intent;
+            if (intent == DisconnectionIntent.Unexpected && MachineState == State.Disconnected &&
+                _lastDisconnectionIntent == DisconnectionIntent.UserRequested)
+            {
+                intent = DisconnectionIntent.UserRequested;
+            }
+
+            VpnState currentState = await MapStateAsync(MachineState).ConfigureAwait(false);
+            _vpnStateSideEffects.PrepareForShutdown(currentState, intent);
+            _messagesCts.Cancel();
+            CancelSession();
+            _lastDisconnectionIntent = intent;
+            _localAgent.CloseTlsChannel();
+
+            // Join the existing disconnect task rather than performing a second,
+            // concurrent tunnel/firewall teardown.
+            await StartDisconnectingTunnelAsync().ConfigureAwait(false);
+            VpnState vpnState = await MapStateAsync(State.Disconnected).ConfigureAwait(false);
+            await _vpnStateSideEffects.ApplyAsync(vpnState, State.Disconnected).ConfigureAwait(false);
+            message.Completion.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            _messagesCts.Cancel();
+            message.Completion.TrySetException(ex);
+        }
     }
 
     private async Task ProcessMaintenanceShutdownRequestAsync(MaintenanceShutdownMessage message)
@@ -245,7 +286,7 @@ internal sealed partial class VpnConnectionStateMachine
             return;
         }
 
-        await ProcessConnectRequestAsync(new ConnectRequestMessage(_servers, _vpnConfig, _credentials.Value)).ConfigureAwait(false);
+        await ProcessConnectRequestAsync(new ConnectRequestMessage(_servers, _vpnConfig, _credentials.Value, _connectionRequestId)).ConfigureAwait(false);
     }
 
     private async Task ProcessReportDisconnectedMessageAsync(ReportDisconnectedMessage message)

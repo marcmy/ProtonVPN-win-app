@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2026 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -50,5 +50,6 @@ public interface IConnectionManager
     Task DisconnectAsync(VpnTriggerDimension vpnTriggerDimension, DisconnectionIntent disconnectionIntent, VpnError vpnError = VpnError.None);
     Task<MaintenanceShutdownResponseIpcEntity?> PrepareMaintenanceShutdownAsync(string reason, CancellationToken cancellationToken = default);
 
+    void ForgetInterruptedConnection();
     Task InitializeAsync(IConnectionIntent? connectionIntent);
 }

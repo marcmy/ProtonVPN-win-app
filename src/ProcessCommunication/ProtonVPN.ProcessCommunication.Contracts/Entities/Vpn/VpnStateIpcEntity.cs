@@ -53,4 +53,7 @@ public class VpnStateIpcEntity
 
     [DataMember(Order = 10)]
     public DisconnectionIntentIpcEntity DisconnectionIntent { get; set; }
+
+    [DataMember(Order = 11, IsRequired = false)]
+    public Guid ConnectionRequestId { get; set; }
 }

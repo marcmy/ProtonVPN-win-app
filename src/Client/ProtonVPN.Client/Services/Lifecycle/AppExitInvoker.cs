@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2025 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -160,6 +160,11 @@ public class AppExitInvoker : IAppExitInvoker
                     return;
                 }
             }
+        }
+
+        if (disconnectionIntent == DisconnectionIntent.UserRequested)
+        {
+            _connectionManager.ForgetInterruptedConnection();
         }
 
         bool shouldReleaseArmedStandardKillSwitch = disconnectionIntent == DisconnectionIntent.UserRequested &&

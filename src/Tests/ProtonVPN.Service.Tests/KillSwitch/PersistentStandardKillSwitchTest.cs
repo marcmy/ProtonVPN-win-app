@@ -29,6 +29,7 @@ using NSubstitute;
 using ProtonVPN.Common.Core.Dns;
 using ProtonVPN.Common.Core.Networking;
 using ProtonVPN.Common.Legacy.KillSwitch;
+using ProtonVPN.Common.Legacy.Vpn;
 using ProtonVPN.Configurations.Contracts;
 using ProtonVPN.Configurations.Contracts.Entities;
 using ProtonVPN.EntityMapping.Contracts;
@@ -516,6 +517,58 @@ public class PersistentStandardKillSwitchTest
         result.IsPersistentProtectionVerified.Should().BeTrue();
         result.KillSwitchMode.Should().Be(KillSwitchMode.Soft);
         killSwitch.IsStandardKillSwitchArmed.Should().BeTrue();
+    }
+
+    [TestMethod]
+    public async Task ServiceStop_AfterUserDisconnect_DoesNotRearmStandardKillSwitch()
+    {
+        ApplyMode(KillSwitchModeIpcEntity.Soft);
+        Service.KillSwitch.KillSwitch killSwitch = CreateKillSwitch();
+        killSwitch.Start();
+        killSwitch.OnVpnConnected(new VpnState(VpnStatus.Connected, VpnError.None,
+            "10.2.0.2", "198.51.100.10", 51820, VpnProtocol.WireGuardUdp));
+        killSwitch.IsStandardKillSwitchArmed.Should().BeTrue();
+
+        IPortMappingProtocolClient pmp = Substitute.For<IPortMappingProtocolClient>();
+        IIPv6Manager ipv6Manager = Substitute.For<IIPv6Manager>();
+        VpnStateSideEffects sideEffects = new(_logger, killSwitch, Substitute.For<ISplitTunnel>(),
+            ipv6Manager, pmp, CreateRouteShim(pmp), _serviceSettings);
+
+        TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ipv6Manager.OnVpnStatusChangedAsync(VpnStatus.Disconnected).Returns(_ =>
+        {
+            entered.TrySetResult();
+            return release.Task;
+        });
+        ITunnelOrchestrator tunnelOrchestrator = Substitute.For<ITunnelOrchestrator>();
+
+        IVpnEndpointCandidates candidates = Substitute.For<IVpnEndpointCandidates>();
+        VpnConnectionStateMachine sm = new(_logger, Substitute.For<ILocalAgent>(),
+            Substitute.For<ILocalAgentTlsCredentialsCache>(), Substitute.For<ILocalAgentEventReceiver>(),
+            candidates, Substitute.For<IConnectionProbe>(), tunnelOrchestrator, sideEffects);
+
+        sm.Disconnect(VpnError.None, DisconnectionIntent.UserRequested);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // The awaited IPv6 transition callback is a supervisor checkpoint, unlike background tunnel teardown.
+            sm.Connect([], new VpnConfig(new VpnConfigParameters { PreferredProtocols = [VpnProtocol.WireGuardUdp] }), default);
+            sm.Reconnect();
+            Task stopping = sm.DisconnectAsync(DisconnectionIntent.Unexpected);
+            stopping.IsCompleted.Should().BeFalse("service stop must wait for the pending transition");
+            release.TrySetResult();
+            await stopping.WaitAsync(TimeSpan.FromSeconds(5));
+            candidates.DidNotReceive().Set(Arg.Any<System.Collections.Generic.IReadOnlyList<VpnHost>>());
+            killSwitch.IsStandardKillSwitchArmed.Should().BeFalse();
+            _stateStorage.Load().Should().Be(StandardKillSwitchState.Disarmed);
+            _ipFilter.Permanent.GetFilterCount().Should().Be(0);
+            _firewall.LeakProtectionEnabled.Should().BeFalse();
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
     }
 
     [TestMethod]

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2025 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -57,6 +57,7 @@ public class AutoConnectTriggerHandler : IHandler,
     private readonly IGuestHoleManager _guestHoleManager;
     private readonly IUserAuthenticator _userAuthenticator;
     private readonly IMaintenanceReconnectStorage? _maintenanceReconnectStorage;
+    private readonly IInterruptedConnectionStorage? _interruptedConnectionStorage;
     private readonly IProfilesManager? _profilesManager;
     private readonly IEntityMapper? _entityMapper;
 
@@ -76,7 +77,8 @@ public class AutoConnectTriggerHandler : IHandler,
         IUserAuthenticator userAuthenticator,
         IMaintenanceReconnectStorage? maintenanceReconnectStorage = null,
         IProfilesManager? profilesManager = null,
-        IEntityMapper? entityMapper = null)
+        IEntityMapper? entityMapper = null,
+        IInterruptedConnectionStorage? interruptedConnectionStorage = null)
     {
         _connectionManager = connectionManager;
         _recentConnectionsManager = recentConnectionsManager;
@@ -87,6 +89,7 @@ public class AutoConnectTriggerHandler : IHandler,
         _maintenanceReconnectStorage = maintenanceReconnectStorage;
         _profilesManager = profilesManager;
         _entityMapper = entityMapper;
+        _interruptedConnectionStorage = interruptedConnectionStorage;
     }
 
     public void Receive(LoggedOutMessage message)
@@ -165,31 +168,40 @@ public class AutoConnectTriggerHandler : IHandler,
             }
         }
 
-        if (_userAuthenticator.IsAutoLogin == true &&
-            _settings.IsAutoConnectEnabled &&
-            _connectionManager.IsDisconnected)
+        if (_userAuthenticator.IsAutoLogin == true && _connectionManager.IsDisconnected)
         {
-            await AutoConnectAsync();
+            if (_settings.IsResumeInterruptedConnectionEnabled &&
+                _interruptedConnectionStorage?.Load() is { } interruptedState)
+            {
+                // Keep the saved connection until a confirmed connection replaces it or the user cancels.
+                await ReconnectAfterMaintenanceAsync(interruptedState);
+                return;
+            }
+
+            _interruptedConnectionStorage?.Clear();
+            if (_settings.IsAutoConnectEnabled)
+            {
+                await AutoConnectAsync();
+            }
         }
     }
 
     private async Task ReconnectAfterMaintenanceAsync(MaintenanceReconnectState maintenanceState)
     {
-        IConnectionIntent? intent = null;
+        IConnectionIntent? savedIntent = maintenanceState.ConnectionIntent is not null && _entityMapper is not null
+            ? _entityMapper.Map<SerializableConnectionIntent, IConnectionIntent>(maintenanceState.ConnectionIntent)
+            : null;
+        IConnectionIntent? currentProfile = maintenanceState.ProfileId.HasValue
+            ? _profilesManager?.GetById(maintenanceState.ProfileId.Value)
+            : null;
 
-        if (maintenanceState.ProfileId.HasValue && _profilesManager is not null)
-        {
-            intent = _profilesManager.GetById(maintenanceState.ProfileId.Value);
-        }
+        IConnectionIntent intent = currentProfile ?? savedIntent ?? _recentConnectionsManager.GetDefaultConnection();
+        // Profile identity alone does not establish equality: its location/features may have changed.
+        bool sameIntent = savedIntent is not null &&
+            new ConnectionIntent(intent.Location, intent.Feature).IsSameAs(savedIntent);
+        ConnectionReconnectPreference? preference = sameIntent ? maintenanceState.Preference : null;
 
-        if (intent is null && maintenanceState.ConnectionIntent is not null && _entityMapper is not null)
-        {
-            intent = _entityMapper.Map<SerializableConnectionIntent, IConnectionIntent>(maintenanceState.ConnectionIntent);
-        }
-
-        intent ??= _recentConnectionsManager.GetDefaultConnection();
-
-        await _connectionManager.ConnectAsync(VpnTriggerDimension.Auto, intent, maintenanceState.Preference);
+        await _connectionManager.ConnectAsync(VpnTriggerDimension.Auto, intent, preference);
     }
 
     private bool HasValidConnectionCertificate()

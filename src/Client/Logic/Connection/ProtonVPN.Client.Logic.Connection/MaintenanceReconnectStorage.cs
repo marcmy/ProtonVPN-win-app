@@ -44,8 +44,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
     private readonly IStaticConfiguration _staticConfiguration;
     private readonly ISettings _settings;
     private readonly Func<DateTime> _utcNowProvider;
-    private readonly TimeSpan _maxAge;
-    private readonly object _fileLock = new();
+    private readonly TimeSpan? _maxAge;
+    private readonly string _filePrefix;
+    protected object FileLock { get; } = new();
 
     public MaintenanceReconnectStorage(
         ILogger logger,
@@ -61,17 +62,24 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         ISettings settings,
         Func<DateTime> utcNowProvider,
         TimeSpan maxAge)
+        : this(logger, staticConfiguration, settings, utcNowProvider, maxAge, "MaintenanceReconnect")
+    {
+    }
+
+    protected MaintenanceReconnectStorage(ILogger logger, IStaticConfiguration staticConfiguration, ISettings settings,
+        Func<DateTime> utcNowProvider, TimeSpan? maxAge, string filePrefix)
     {
         _logger = logger;
         _staticConfiguration = staticConfiguration;
         _settings = settings;
         _utcNowProvider = utcNowProvider;
         _maxAge = maxAge;
+        _filePrefix = filePrefix;
     }
 
-    public void Save(MaintenanceReconnectState state)
+    public virtual void Save(MaintenanceReconnectState state)
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (string.IsNullOrEmpty(path))
@@ -114,9 +122,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    public MaintenanceReconnectState? Load()
+    public virtual MaintenanceReconnectState? Load()
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (string.IsNullOrEmpty(path) || !File.Exists(path))
@@ -136,8 +144,8 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
 
                 DateTime now = _utcNowProvider();
                 if (state.CreatedAtUtc == default ||
-                    now - state.CreatedAtUtc > _maxAge ||
-                    state.CreatedAtUtc - now > TimeSpan.FromMinutes(5))
+                    (_maxAge.HasValue && (now - state.CreatedAtUtc > _maxAge.Value ||
+                    state.CreatedAtUtc - now > TimeSpan.FromMinutes(5))))
                 {
                     _logger.Info<ConnectLog>("Discarding expired maintenance reconnect state.");
                     DeleteFileQuietly(path);
@@ -155,9 +163,9 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    public void Clear()
+    public virtual void Clear()
     {
-        lock (_fileLock)
+        lock (FileLock)
         {
             string? path = GetFilePath();
             if (!string.IsNullOrEmpty(path))
@@ -167,7 +175,7 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
         }
     }
 
-    private string? GetFilePath()
+    protected string? GetFilePath()
     {
         string? userId = _settings.UserId;
         if (string.IsNullOrWhiteSpace(userId) || string.IsNullOrWhiteSpace(_staticConfiguration.StorageFolder))
@@ -177,7 +185,7 @@ public class MaintenanceReconnectStorage : IMaintenanceReconnectStorage
 
         byte[] hashBytes = SHA256.HashData(Encoding.UTF8.GetBytes(userId));
         string userHash = Convert.ToHexString(hashBytes)[..16].ToLowerInvariant();
-        return Path.Combine(_staticConfiguration.StorageFolder, $"MaintenanceReconnect.{userHash}.json");
+        return Path.Combine(_staticConfiguration.StorageFolder, $"{_filePrefix}.{userHash}.json");
     }
 
     private static void DeleteFileQuietly(string path)

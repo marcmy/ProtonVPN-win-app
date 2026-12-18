@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <root>
   <!-- 
     Microsoft ResX Schema 
@@ -2323,6 +2323,12 @@
   </data>
   <data name="Settings_General_AutoStartup_AutoConnect_Description" xml:space="preserve">
     <value>Automatically connects to your default connection when Proton VPN opens.</value>
+  </data>
+  <data name="Settings_General_AutoStartup_ResumeInterrupted" xml:space="preserve">
+    <value>Resume interrupted connection</value>
+  </data>
+  <data name="Settings_General_AutoStartup_ResumeInterrupted_Description" xml:space="preserve">
+    <value>Reconnect to your previous VPN connection after a restart, crash, or power loss. Does not resume after manually disconnecting or exiting. Turn off Auto-connect to reconnect only after interruptions.</value>
   </data>
   <data name="Settings_General_AutoStartup_AutoLaunch" xml:space="preserve">
     <value>Auto-launch</value>

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2025 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -56,6 +56,7 @@ public interface IUserSettings
     bool IsCustomDnsServersEnabled { get; set; }
     List<CustomDnsServer> CustomDnsServersList { get; set; }
     bool IsAutoConnectEnabled { get; set; }
+    bool IsResumeInterruptedConnectionEnabled { get; set; }
     bool IsNetShieldEnabled { get; set; }
     NetShieldMode NetShieldMode { get; set; }
     bool IsPortForwardingEnabled { get; set; }

@@ -6,9 +6,9 @@ namespace ProtonVPN.FastPatch.Native;
 
 internal static class NativeInstaller
 {
-    private const string WorkerArgument = "--install-worker";
-    private const string InteractiveWorkerArgument = "--install-worker-interactive";
+
     private const string MutexName = @"Global\ProtonVPNCustomPatchInstaller";
+    internal static bool ProgressOutputStalled { get; private set; }
 
     public static int Run(bool worker, bool interactive = false)
     {
@@ -29,13 +29,29 @@ internal static class NativeInstaller
             ProtectedPaths.CheckSingleLink(pin.SafeFileHandle, executable);
             string canonicalExecutable = NormalizeLocalCanonicalExecutablePath(ProtectedPaths.GetFinalPath(pin.SafeFileHandle));
             Paths.CheckAncestors(canonicalExecutable);
-            string workerArg = interactive ? InteractiveWorkerArgument : WorkerArgument;
+            using var relay = ProgressRelay.TryCreate();
+            // With no relay, the same elevated worker runs silently and keeps its protected log.
+            string workerArg = $"--install-worker-relay {relay?.Name ?? "unavailable"} {Environment.ProcessId}";
             using var process = Process.Start(new ProcessStartInfo(canonicalExecutable, workerArg)
             {
-                UseShellExecute = true, Verb = "runas", WorkingDirectory = ProtectedPaths.ProgramFiles
+                UseShellExecute = true, Verb = "runas", WorkingDirectory = ProtectedPaths.ProgramFiles,
+                WindowStyle = ProcessWindowStyle.Hidden
             }) ?? throw new IOException("Could not start elevated installer.");
+            using var relayDeadline = new CancellationTokenSource();
+            Task receive = relay is null ? Task.CompletedTask :
+                Task.Run(() => relay.ReceiveAsync(process.Id, Console.Out, relayDeadline.Token));
             process.WaitForExit();
             int code = process.ExitCode;
+            relayDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            bool incomplete = relay is null || !ProgressRelay.TryDrain(receive, TimeSpan.FromSeconds(3));
+            if (!receive.IsCompleted)
+            {
+                // A blocked writer may hold the Console writer lock indefinitely.
+                // Do not let that output sink delay restarting the original-session client.
+                ProgressOutputStalled = true;
+                Console.SetOut(TextWriter.Null);
+                Console.SetError(TextWriter.Null);
+            }
             if (code is 10 or 11)
             {
                 string versionRoot = Path.Combine(ProtectedPaths.InstallRoot, "v" + payload.Version);
@@ -61,10 +77,14 @@ internal static class NativeInstaller
                     Console.Error.WriteLine($"Could not restart the unelevated client: {ex.Message}");
                     return code == 10 ? 2 : 1;
                 }
+                if (incomplete && !ProgressOutputStalled)
+                    Console.Error.WriteLine("Live progress unavailable or incomplete; consult the protected installation log if needed.");
                 if (code == 11)
                     Console.Error.WriteLine(@"Installation failed and was rolled back. Inspect the log in C:\Program Files\.ProtonVPNNativeFastPatch (Administrator access required).");
                 return code == 10 ? 0 : 1;
             }
+            if (incomplete && !ProgressOutputStalled)
+                Console.Error.WriteLine("Live progress unavailable or incomplete; consult the protected installation log if needed.");
             if (code != 0)
                 Console.Error.WriteLine($@"Elevated installer exited with code {code}. Inspect the log in C:\Program Files\.ProtonVPNNativeFastPatch (Administrator access required).");
             return code;

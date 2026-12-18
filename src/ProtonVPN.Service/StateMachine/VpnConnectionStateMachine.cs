@@ -62,6 +62,10 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     private CancellationTokenSource _localAgentChannelsCts = new();
 
     private Task? _disconnectTask;
+    private readonly object _shutdownLock = new();
+    private Task? _shutdownTask;
+    private Guid _connectionRequestId;
+    private bool _shutdownPending; // Guarded by _sessionStateLock.
     private bool _connectionCredentialsMonitorStarted;
     private long _connectionCredentialsSubscribedVersion;
     private bool _hasPortForwardingError;
@@ -159,9 +163,9 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         StartMessageSupervisor();
     }
 
-    public void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials)
+    public void Connect(IReadOnlyList<VpnHost> servers, VpnConfig config, VpnCredentials credentials, Guid connectionRequestId = default)
     {
-        PostMessage(new ConnectRequestMessage(servers, config, credentials));
+        PostMessage(new ConnectRequestMessage(servers, config, credentials, connectionRequestId));
     }
 
     public void Reconnect()
@@ -178,23 +182,26 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
     // This method should only be used by the service shutdown logic
     // to synchronously wait for the tunnel to disconnect before allowing the process to exit.
     // It will not modify state in the state machine, therefore SubscribeToStateChanged callbacks will not be triggered.
-    public async Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected)
+    public Task DisconnectAsync(DisconnectionIntent intent = DisconnectionIntent.Unexpected)
     {
-        VpnState currentState = await MapStateAsync(MachineState);
-        _vpnStateSideEffects.PrepareForShutdown(currentState, intent);
+        lock (_shutdownLock)
+        {
+            if (_shutdownTask is not null)
+                return _shutdownTask;
 
-        _messagesCts.Cancel();
-
-        CancelSession();
-        _lastDisconnectionIntent = intent;
-
-        _localAgent.CloseTlsChannel();
-        await _tunnelOrchestrator.DisconnectAsync();
-
-        State machineState = State.Disconnected;
-        VpnState vpnState = await MapStateAsync(machineState);
-
-        await _vpnStateSideEffects.ApplyAsync(vpnState, machineState);
+            // Close the session-renewal gate before cancelling the current session.
+            // Accepted disconnect requests still finish in queue order.
+            lock (_sessionStateLock)
+            {
+                _shutdownPending = true;
+            }
+            CancelSession();
+            TaskCompletionSource completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _shutdownTask = completion.Task;
+            if (!_messageQueue.Writer.TryWrite(new ServiceShutdownMessage(intent, completion)))
+                completion.TrySetException(new InvalidOperationException("Unable to queue service shutdown."));
+            return _shutdownTask;
+        }
     }
 
     public async Task<MaintenanceShutdownResult> PrepareMaintenanceShutdownAsync(
@@ -275,11 +282,16 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
         }
     }
 
-    private void ResetSessionContext()
+    private bool TryResetSessionContext()
     {
         CancellationTokenSource previousSessionCts;
         lock (_sessionStateLock)
         {
+            if (_shutdownPending)
+            {
+                return false;
+            }
+
             previousSessionCts = _sessionCts;
             _sessionCts = new();
 
@@ -290,6 +302,7 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
 
         previousSessionCts.Cancel();
         previousSessionCts.Dispose();
+        return true;
     }
 
     private void StartMonitoringCredentialsUpdates()
@@ -832,7 +845,10 @@ internal sealed partial class VpnConnectionStateMachine : IVpnConnectionStateMac
                 : null,
             label: server?.Label ?? string.Empty,
             connectionCertificate: connectionCertificate,
-            disconnectionIntent: disconnectionIntent);
+            disconnectionIntent: disconnectionIntent)
+        {
+            ConnectionRequestId = _connectionRequestId,
+        };
     }
 
     public void SubscribeToStateChanged(Func<VpnState, Task> action)

@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2023 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -38,6 +38,7 @@ public class ConnectionLogicModule : Module
     {
         builder.RegisterType<ConnectionManager>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<MaintenanceReconnectStorage>().AsImplementedInterfaces().SingleInstance();
+        builder.RegisterType<InterruptedConnectionStorage>().As<IInterruptedConnectionStorage>().SingleInstance();
         builder.RegisterType<PortForwardingManager>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<GuestHoleServersFileStorage>().AsImplementedInterfaces().SingleInstance();
         builder.RegisterType<GuestHoleManager>().AsImplementedInterfaces().SingleInstance();

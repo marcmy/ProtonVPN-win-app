@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Copyright (c) 2024 Proton AG
  *
  * This file is part of ProtonVPN.
@@ -45,6 +45,9 @@ public partial class AutoStartupSettingsPageViewModel : SettingsPageViewModelBas
     [ObservableProperty]
     public partial bool IsAutoConnectEnabled { get; set; }
 
+    [ObservableProperty]
+    public partial bool IsResumeInterruptedConnectionEnabled { get; set; }
+
     public bool IsAutoLaunchOpenOnDesktop
     {
         get => IsAutoLaunchMode(AutoLaunchMode.OpenOnDesktop);
@@ -87,7 +90,8 @@ public partial class AutoStartupSettingsPageViewModel : SettingsPageViewModelBas
         [
             ChangedSettingArgs.Create(() => Settings.AutoLaunchMode, () => CurrentAutoLaunchMode),
             ChangedSettingArgs.Create(() => Settings.IsAutoLaunchEnabled, () => IsAutoLaunchEnabled),
-            ChangedSettingArgs.Create(() => Settings.IsAutoConnectEnabled, () => IsAutoConnectEnabled)
+            ChangedSettingArgs.Create(() => Settings.IsAutoConnectEnabled, () => IsAutoConnectEnabled),
+            ChangedSettingArgs.Create(() => Settings.IsResumeInterruptedConnectionEnabled, () => IsResumeInterruptedConnectionEnabled)
         ];
     }
 
@@ -96,6 +100,7 @@ public partial class AutoStartupSettingsPageViewModel : SettingsPageViewModelBas
         IsAutoLaunchEnabled = Settings.IsAutoLaunchEnabled;
         CurrentAutoLaunchMode = Settings.AutoLaunchMode;
         IsAutoConnectEnabled = Settings.IsAutoConnectEnabled;
+        IsResumeInterruptedConnectionEnabled = Settings.IsResumeInterruptedConnectionEnabled;
     }
 
     private bool IsAutoLaunchMode(AutoLaunchMode autoLaunchMode)

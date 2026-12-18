@@ -13,11 +13,75 @@ internal static class SelfTests
         Console.WriteLine("All native FastPatch self-tests passed.");
     }
 
+    private static void TestProgressRelay()
+    {
+        using var relay = new ProgressRelay();
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            Environment.ProcessPath!, $"--self-test-progress-worker {relay.Name} {Environment.ProcessId}")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true
+        }) ?? throw new IOException("Could not launch progress test worker.");
+        using var output = new StringWriter();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        Task receive = relay.ReceiveAsync(child.Id, output, timeout.Token);
+        child.WaitForExitAsync(timeout.Token).GetAwaiter().GetResult();
+        receive.GetAwaiter().GetResult();
+        Check(child.ExitCode == 0 && output.ToString().Trim() == "FastPatch progress test",
+            "FastPatch worker progress was not relayed.");
+
+        using var unexpected = new ProgressRelay();
+        using var rejectedOutput = new StringWriter();
+        Task rejected = unexpected.ReceiveAsync(int.MaxValue, rejectedOutput, timeout.Token);
+        using (var writer = ProgressRelay.Connect(unexpected.Name, Environment.ProcessId.ToString()))
+        {
+            Reject(() => rejected.GetAwaiter().GetResult(), "Unexpected progress sender PID");
+            Check(rejectedOutput.ToString().Length == 0, "Unverified progress sender reached the terminal.");
+            unexpected.Dispose();
+            // Losing the parent terminal must not throw into the installation transaction.
+            writer.WriteLine("Disconnected terminal");
+            writer.WriteLine("Continue transaction");
+        }
+
+        using var wrongParent = new ProgressRelay();
+        Reject(() => { using var _ = ProgressRelay.Connect(wrongParent.Name, int.MaxValue.ToString()); },
+            "Unexpected progress receiver PID");
+
+        using var rejectedParent = new ProgressRelay();
+        using (TextWriter discarded = ProgressRelay.ConnectOrDiscard(rejectedParent.Name, int.MaxValue.ToString()))
+            Check(ReferenceEquals(discarded, TextWriter.Null), "An unverified receiver must disable presentation, not installation.");
+        using (TextWriter unavailable = ProgressRelay.ConnectOrDiscard("unavailable", Environment.ProcessId.ToString()))
+            Check(ReferenceEquals(unavailable, TextWriter.Null), "A missing relay must not abort installation.");
+
+        TaskCompletionSource stalled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Check(!ProgressRelay.TryDrain(stalled.Task, TimeSpan.FromMilliseconds(30)) && !stalled.Task.IsCompleted,
+            "Stalled progress drain must return without waiting on the output sink.");
+        stalled.TrySetResult();
+
+        if (ProtectedPaths.Elevated())
+        {
+            // The creator ACE belongs to a different SID, so this client must use
+            // the administrator ACE rather than the original user's FullControl.
+            Console.WriteLine("Testing administrator-only progress pipe creation.");
+            using var adminRelay = new ProgressRelay(new System.Security.Principal.SecurityIdentifier(
+                System.Security.Principal.WellKnownSidType.LocalServiceSid, null));
+            using var adminOutput = new StringWriter();
+            using var adminTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Task adminReceive = adminRelay.ReceiveAsync(Environment.ProcessId, adminOutput, adminTimeout.Token);
+            Console.WriteLine("Testing administrator-only progress pipe connection.");
+            using (TextWriter adminWriter = ProgressRelay.Connect(adminRelay.Name, Environment.ProcessId.ToString()))
+                adminWriter.WriteLine("Administrator ACE");
+            adminReceive.GetAwaiter().GetResult();
+            Check(adminOutput.ToString().Trim() == "Administrator ACE", "Administrator-only pipe access failed.");
+        }
+    }
+
     // Runs in both --self-test (unelevated) and --self-test-protected (elevated CI) so no unit tests are skipped on admin runners.
     public static void RunCoreTests()
     {
         // Verify atomic handle-based check works on real Program Files in both unelevated and elevated contexts.
         ProtectedPaths.Check(ProtectedPaths.ProgramFiles);
+        TestProgressRelay();
 
         using var tampered = Build(tamper: true);
         Reject(() => { using var _ = new Payload(tampered); }, "Tampered archive");

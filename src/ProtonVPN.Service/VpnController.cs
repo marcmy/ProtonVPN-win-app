@@ -145,7 +145,7 @@ public class VpnController : IVpnController
         }
 
         cancelToken.ThrowIfCancellationRequested();
-        _stateMachine.Connect(endpoints, config, credentials);
+        _stateMachine.Connect(endpoints, config, credentials, connectionRequest.RetryId);
     }
 
     public async Task Disconnect(DisconnectionRequestIpcEntity disconnectionRequest, CancellationToken cancelToken)
