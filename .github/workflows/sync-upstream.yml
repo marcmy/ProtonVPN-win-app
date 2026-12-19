@@ -47,7 +47,6 @@ jobs:
 
   sync:
     permissions:
-      actions: write
       contents: write
       pull-requests: write
     if: github.repository == 'marcmy/ProtonVPN-win-app'
@@ -59,6 +58,7 @@ jobs:
 
     outputs:
       published_sha: ${{ steps.publish.outputs.published_sha }}
+      dispatch_workflows: ${{ steps.plan_dispatch.outputs.result }}
     steps:
       - name: Check out fork branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -132,6 +132,30 @@ jobs:
       #   if: steps.sync.outputs.changed == 'true'
       #   run: make test
 
+      - name: Plan checks for default-token sync
+        id: plan_dispatch
+        if: steps.sync.outputs.changed == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          SYNC_TOKEN_PRESENT: ${{ secrets.SYNC_TOKEN != '' }}
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            // A dedicated PAT already emits normal push events. Only compensate for
+            // GITHUB_TOKEN's suppressed push workflows when the fallback was used.
+            if (process.env.SYNC_TOKEN_PRESENT === 'true') {
+              core.info('Dedicated sync credential used; normal push triggers apply.');
+              return [];
+            }
+            const { execFileSync } = require('node:child_process');
+            const paths = execFileSync('git', ['diff', '--no-renames', '--name-only', '-z', 'HEAD^1', 'HEAD']).toString('utf8').split('\0').filter(Boolean);
+            const workflows = ['supply-chain-audit.yml'];
+            if (paths.some(p => !p.endsWith('.md'))) workflows.push('codeql.yml', 'migration-net10-tests.yml');
+            if (paths.some(p => /\.(csproj|props|targets|slnx)$/.test(p) || /(^|\/)global\.json$/.test(p) || ['.github/workflows/nuget-dependency-submission.yml', '.github/scripts/restore-nuget-lockfiles.ps1', '.github/scripts/submit-nuget-snapshot.py'].includes(p))) workflows.push('nuget-dependency-submission.yml');
+            if (paths.some(p => /\.csproj$|(^|\/)packages\.lock\.json$/.test(p) || ['Directory.Packages.props', '.trivyignore.yaml', '.github/dependabot.yml', '.github/workflows/medium-vulnerability-report.yml', '.github/scripts/summarize-trivy-report.py', '.github/scripts/validate-trivy-ignore.py', '.github/SECURITY-AUTOMATION.md'].includes(p))) workflows.push('medium-vulnerability-report.yml');
+            if (paths.some(p => p.startsWith('.github/scripts/') || p.startsWith('tools/FastPatch.Native/') || /^scripts\/Install-ProtonVPN.*\.ps1$/.test(p) || ['.github/workflows/migration-patch-tooling.yml', 'scripts/New-ProtonVPNPatchSfx.ps1', 'scripts/Build-NativeFastPatch.ps1'].includes(p))) workflows.push('migration-patch-tooling.yml');
+            return workflows;
+
       - name: Push sync
         id: publish
         if: steps.sync.outputs.changed == 'true'
@@ -150,39 +174,41 @@ jobs:
           UPSTREAM_NAME: ${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}
         run: bash .github/scripts/sync-conflict-pr.sh
 
-      - name: Dispatch checks for default-token sync
-        if: steps.publish.outputs.published_sha != ''
+  dispatch-synced-checks:
+    name: Dispatch sync check (${{ matrix.workflow }})
+    needs: sync
+    if: needs.sync.outputs.published_sha != '' && needs.sync.outputs.dispatch_workflows != '' && needs.sync.outputs.dispatch_workflows != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    strategy:
+      fail-fast: false
+      matrix:
+        workflow: ${{ fromJSON(needs.sync.outputs.dispatch_workflows) }}
+    steps:
+      - name: Dispatch enabled workflow
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         env:
-          SYNC_TOKEN_PRESENT: ${{ secrets.SYNC_TOKEN != '' }}
+          WORKFLOW_ID: ${{ matrix.workflow }}
+          PUBLISHED_SHA: ${{ needs.sync.outputs.published_sha }}
         with:
           github-token: ${{ github.token }}
           script: |
-            // A dedicated PAT already emits normal push events. Only compensate for
-            // GITHUB_TOKEN's suppressed push workflows when the fallback was used.
-            if (process.env.SYNC_TOKEN_PRESENT === 'true') {
-              core.info('Dedicated sync credential used; normal push triggers apply.');
+            const workflow_id = process.env.WORKFLOW_ID;
+            const repo = context.repo;
+            const { data } = await github.rest.actions.getWorkflow({ ...repo, workflow_id });
+            if (['disabled_manually', 'disabled_inactivity', 'disabled_fork'].includes(data.state)) {
+              core.info(`Skipping ${workflow_id}: ${data.state}`);
               return;
             }
-            const { execFileSync } = require('node:child_process');
-            const paths = execFileSync('git', ['diff', '--name-only', '-z', 'HEAD^1', 'HEAD']).toString('utf8').split('\0').filter(Boolean);
-            const workflows = ['supply-chain-audit.yml'];
-            if (paths.some(p => !p.endsWith('.md'))) workflows.push('codeql.yml', 'migration-net10-tests.yml');
-            if (paths.some(p => /\.(csproj|props|targets|slnx)$/.test(p) || /(^|\/)global\.json$/.test(p) || ['.github/workflows/nuget-dependency-submission.yml', '.github/scripts/restore-nuget-lockfiles.ps1', '.github/scripts/submit-nuget-snapshot.py'].includes(p))) workflows.push('nuget-dependency-submission.yml');
-            if (paths.some(p => /\.csproj$|(^|\/)packages\.lock\.json$/.test(p) || ['Directory.Packages.props', '.trivyignore.yaml', '.github/dependabot.yml', '.github/workflows/medium-vulnerability-report.yml', '.github/scripts/summarize-trivy-report.py', '.github/scripts/validate-trivy-ignore.py', '.github/SECURITY-AUTOMATION.md'].includes(p))) workflows.push('medium-vulnerability-report.yml');
-            if (paths.some(p => p.startsWith('.github/scripts/') || p.startsWith('tools/FastPatch.Native/') || /^scripts\/Install-ProtonVPN.*\.ps1$/.test(p) || ['.github/workflows/migration-patch-tooling.yml', 'scripts/New-ProtonVPNPatchSfx.ps1', 'scripts/Build-NativeFastPatch.ps1'].includes(p))) workflows.push('migration-patch-tooling.yml');
-            const results = await Promise.allSettled(workflows.map(workflow_id =>
-              github.rest.actions.createWorkflowDispatch({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: 'marc/proton-main',
-                workflow_id
-              })
-            ));
-            const failed = results.flatMap((result, index) =>
-              result.status === 'rejected' ? [`${workflows[index]}: ${result.reason}`] : []
-            );
-            if (failed.length) core.setFailed(failed.join('; '));
+            if (data.state !== 'active') throw new Error(`Unexpected state for ${workflow_id}: ${data.state}`);
+            core.info(`Dispatching ${workflow_id} on ${process.env.FORK_BRANCH} (sync published ${process.env.PUBLISHED_SHA})`);
+            await github.rest.actions.createWorkflowDispatch({
+              ...repo,
+              workflow_id,
+              ref: process.env.FORK_BRANCH
+            });
 
   audit-synced-workflows:
     name: Audit synced GitHub Actions
