@@ -3,7 +3,7 @@
 # no SARIF upload, so it cannot conflict with Default Setup.
 # After switching CodeQL to Advanced Setup, set repository variable
 # ENABLE_ADVANCED_CODEQL=true to enable uploads on the maintained branch.
-name: CodeQL advanced Windows / Python
+name: CodeQL Advanced
 
 on:
   workflow_dispatch:
